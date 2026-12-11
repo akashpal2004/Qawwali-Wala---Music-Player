@@ -10,8 +10,8 @@ export default function AboutModal({ isOpen, onClose }) {
         {/* Header */}
         <div className="qw-modal-header">
           <div className="qw-modal-title-wrap">
-            <img src="/logo.png" alt="Qawwali Wala" className="qw-modal-brand-logo" />
-            <h3 className="qw-modal-title">About</h3>
+            <img src="/music-icon.png" alt="Music Zone" className="qw-modal-brand-logo qw-icon-badge-img" />
+            <h3 className="qw-modal-title">About Music Zone</h3>
           </div>
           <button
             type="button"
@@ -26,7 +26,7 @@ export default function AboutModal({ isOpen, onClose }) {
         {/* Content */}
         <div className="qw-modal-body">
           <p className="qw-about-lead">
-            <strong>Qawwali Wala</strong> is a dedicated sanctuary for timeless Sufi music, bringing the intimacy, devotion, and ecstasy of the traditional Mehfil directly to your digital listening experience.
+            <strong>Music Zone</strong> is a modern web and PWA music player built to stream, organize, and enjoy your audio collections directly from Google Drive.
           </p>
 
           <div className="qw-about-features-grid">
@@ -35,9 +35,9 @@ export default function AboutModal({ isOpen, onClose }) {
                 <Music size={18} />
               </div>
               <div>
-                <h4 className="qw-feat-title">Traditional Mehfil Atmosphere</h4>
+                <h4 className="qw-feat-title">Instant Public Folder Streaming</h4>
                 <p className="qw-feat-desc">
-                  Curated recordings celebrating the harmonium, tabla, and passionate vocal traditions of South Asia.
+                  Paste any public Google Drive folder link to browse and play tracks right away with background preloading.
                 </p>
               </div>
             </div>
@@ -47,9 +47,9 @@ export default function AboutModal({ isOpen, onClose }) {
                 <ShieldCheck size={18} />
               </div>
               <div>
-                <h4 className="qw-feat-title">Personal Google Drive Stream</h4>
+                <h4 className="qw-feat-title">Optional Private Drive Access</h4>
                 <p className="qw-feat-desc">
-                  Directly connect your personal Google Drive folders to stream your private audio archive without uploading to third-party servers.
+                  Sign in with Google Drive whenever you want to stream your private audio folders without uploading to third-party servers.
                 </p>
               </div>
             </div>
@@ -59,9 +59,9 @@ export default function AboutModal({ isOpen, onClose }) {
                 <Sparkles size={18} />
               </div>
               <div>
-                <h4 className="qw-feat-title">Cinematic Minimal UI</h4>
+                <h4 className="qw-feat-title">Focused Playback Experience</h4>
                 <p className="qw-feat-desc">
-                  Crafted with warm golden hues, rich dark tones, and distraction-free audio controls.
+                  Designed with clean controls, lock-screen media integration, and distraction-free listening across desktop and mobile.
                 </p>
               </div>
             </div>
@@ -69,7 +69,7 @@ export default function AboutModal({ isOpen, onClose }) {
 
           <div className="qw-about-footer-quote">
             <Heart size={14} className="text-gold" />
-            <span>Dedicated to the immortal legacy of Sufi masters.</span>
+            <span>Music Zone — Stream directly from your Drive.</span>
           </div>
         </div>
       </div>

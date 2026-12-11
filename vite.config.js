@@ -1,20 +1,43 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
+import { handleDriveFolderRequest, handleDriveStreamRequest } from './api/_publicDrive.js'
+
+function publicDriveProxyPlugin() {
+  const attachMiddleware = (middlewares) => {
+    middlewares.use('/api/drive-folder', (req, res) => {
+      handleDriveFolderRequest(req, res);
+    });
+    middlewares.use('/api/drive-stream', (req, res) => {
+      handleDriveStreamRequest(req, res);
+    });
+  };
+
+  return {
+    name: 'public-drive-proxy',
+    configureServer(server) {
+      attachMiddleware(server.middlewares);
+    },
+    configurePreviewServer(server) {
+      attachMiddleware(server.middlewares);
+    },
+  };
+}
 
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
+    publicDriveProxyPlugin(),
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg', 'favicon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'logo.png'],
+      includeAssets: ['favicon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'music-icon.png'],
       manifest: {
-        name: 'Qawwali Wala Music Player',
-        short_name: 'Qawwali Player',
-        description: 'Timeless Sufi & Qawwali Music Player',
-        theme_color: '#000000',
-        background_color: '#000000',
+        name: 'Music Zone',
+        short_name: 'Music Zone',
+        description: 'Stream and organize your Google Drive music libraries',
+        theme_color: '#06030D',
+        background_color: '#06030D',
         display: 'standalone',
         start_url: '/',
         scope: '/',
@@ -36,6 +59,7 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,jpg,woff,woff2}'],
+        navigateFallbackDenylist: [/^\/api\//],
       },
     }),
   ],

@@ -7,11 +7,16 @@ import {
   ChevronDown,
   RefreshCw,
   FolderOpen,
+  Folder,
+  FolderPlus,
+  Settings2,
+  X,
   FileAudio,
   Check,
   Loader2,
 } from 'lucide-react';
 import { formatTime } from '../utils/formatters';
+import { extractDriveFolderId } from '../services/driveService';
 
 export default function TrackList({
   tracks = [],
@@ -26,29 +31,57 @@ export default function TrackList({
   onRefresh,
   onLogin: _onLogin,
   onOpenLocations,
+  locations = [],
+  activeLocationId,
+  onSelectLocation,
+  onAddLocation,
   activeLocationName: _activeLocationName,
   searchQuery = '',
   favorites = new Set(),
   onToggleFavorite,
 }) {
-  // Category / Artist filter tag
-  const [selectedTag, setSelectedTag] = useState('All');
   // Sort order: 'default' | 'title' | 'artist' | 'duration'
   const [sortBy, setSortBy] = useState('default');
   const [isSortDropdownOpen, setIsSortDropdownOpen] = useState(false);
   // Context menu for track options
   const [activeMenuTrackId, setActiveMenuTrackId] = useState(null);
+  // Inline add folder link form state
+  const [isAddFolderOpen, setIsAddFolderOpen] = useState(false);
+  const [inlineFolderUrl, setInlineFolderUrl] = useState('');
+  const [inlineFolderName, setInlineFolderName] = useState('');
+  const [inlineFolderError, setInlineFolderError] = useState('');
 
-  // Filter tags list inspired by the reference design
-  const filterTags = [
-    { id: 'All', label: 'All' },
-    { id: 'Nusrat Fateh Ali Khan', label: 'Nusrat Fateh Ali Khan' },
-    { id: 'Sabri Brothers', label: 'Sabri Brothers' },
-    { id: 'Modern Qawwals', label: 'Modern Qawwals' },
-    { id: 'Favorites', label: 'Favorites' },
-  ];
+  const handleInlineAddSubmit = (e) => {
+    e.preventDefault();
+    setInlineFolderError('');
 
-  // Process tracks with search, category filtering, and sorting
+    const cleanId = extractDriveFolderId(inlineFolderUrl);
+    if (!cleanId) {
+      setInlineFolderError('Please paste a valid Google Drive folder link or Folder ID.');
+      return;
+    }
+
+    const existing = locations.find((loc) => loc.folderId === cleanId);
+    if (existing) {
+      if (onSelectLocation) onSelectLocation(existing.id);
+      setInlineFolderUrl('');
+      setInlineFolderName('');
+      setIsAddFolderOpen(false);
+      return;
+    }
+
+    if (onAddLocation) {
+      onAddLocation({
+        name: inlineFolderName.trim() || `Drive Folder (${cleanId.slice(0, 6)})`,
+        folderId: cleanId,
+      });
+    }
+    setInlineFolderUrl('');
+    setInlineFolderName('');
+    setIsAddFolderOpen(false);
+  };
+
+  // Process tracks with search and sorting
   const filteredAndSortedTracks = useMemo(() => {
     let result = [...tracks];
 
@@ -64,30 +97,7 @@ export default function TrackList({
       });
     }
 
-    // 2. Category / Filter tag
-    if (selectedTag === 'Favorites') {
-      result = result.filter((t) => favorites.has(t.id));
-    } else if (selectedTag === 'Nusrat Fateh Ali Khan') {
-      result = result.filter((t) =>
-        t.artist?.toLowerCase().includes('nusrat') ||
-        t.title?.toLowerCase().includes('nusrat')
-      );
-    } else if (selectedTag === 'Sabri Brothers') {
-      result = result.filter((t) =>
-        t.artist?.toLowerCase().includes('sabri') ||
-        t.title?.toLowerCase().includes('sabri')
-      );
-    } else if (selectedTag === 'Modern Qawwals') {
-      result = result.filter(
-        (t) =>
-          !t.artist?.toLowerCase().includes('nusrat') &&
-          !t.title?.toLowerCase().includes('nusrat') &&
-          !t.artist?.toLowerCase().includes('sabri') &&
-          !t.title?.toLowerCase().includes('sabri')
-      );
-    }
-
-    // 3. Sorting
+    // 2. Sorting
     if (sortBy === 'title') {
       result.sort((a, b) => (a.title || '').localeCompare(b.title || ''));
     } else if (sortBy === 'artist') {
@@ -97,7 +107,7 @@ export default function TrackList({
     }
 
     return result;
-  }, [tracks, searchQuery, selectedTag, sortBy, favorites]);
+  }, [tracks, searchQuery, sortBy]);
 
   const handleRowClick = (track) => {
     if (activeTrack?.id === track.id) {
@@ -214,24 +224,110 @@ export default function TrackList({
           </div>
         </div>
 
-        {/* Filter Tags / Pills Row (matching reference image) */}
-        <div className="qw-filter-pills-row" role="tablist">
-          {filterTags.map((tag) => {
-            const isActive = selectedTag === tag.id;
-            return (
-              <button
-                key={tag.id}
-                type="button"
-                className={`qw-filter-pill ${isActive ? 'active-pill' : ''}`}
-                onClick={() => setSelectedTag(tag.id)}
-                role="tab"
-                aria-selected={isActive}
-              >
-                {tag.label}
-              </button>
-            );
-          })}
-        </div>
+        {/* Drive Folder Switcher & Add Folder Link Bar */}
+        {locations.length > 0 && (
+          <div className="qw-folder-bar-wrap">
+            <div className="qw-folder-bar" role="tablist" aria-label="Music Folders">
+              <span className="qw-folder-bar-label">
+                <FolderOpen size={14} />
+                <span>Folder:</span>
+              </span>
+
+              {locations.map((loc) => {
+                const isActiveLoc = loc.id === activeLocationId;
+                return (
+                  <button
+                    key={loc.id}
+                    type="button"
+                    className={`qw-folder-pill ${isActiveLoc ? 'active-folder-pill' : ''}`}
+                    onClick={() => {
+                      if (!isActiveLoc && onSelectLocation) {
+                        onSelectLocation(loc.id);
+                      }
+                    }}
+                    role="tab"
+                    aria-selected={isActiveLoc}
+                    title={`Switch to ${loc.name}`}
+                  >
+                    {isActiveLoc ? <FolderOpen size={14} /> : <Folder size={14} />}
+                    <span>{loc.name}</span>
+                  </button>
+                );
+              })}
+
+              {onAddLocation && (
+                <button
+                  type="button"
+                  className={`qw-folder-add-btn ${isAddFolderOpen ? 'is-open' : ''}`}
+                  onClick={() => {
+                    setIsAddFolderOpen((prev) => !prev);
+                    setInlineFolderError('');
+                  }}
+                  title="Add a Google Drive folder link"
+                >
+                  <FolderPlus size={14} />
+                  <span>Add Folder Link</span>
+                </button>
+              )}
+
+              {onOpenLocations && (
+                <button
+                  type="button"
+                  className="qw-folder-manage-btn"
+                  onClick={onOpenLocations}
+                  title="Manage saved Drive folders"
+                  aria-label="Manage folders"
+                >
+                  <Settings2 size={14} />
+                </button>
+              )}
+            </div>
+
+            {isAddFolderOpen && (
+              <form className="qw-inline-add-folder" onSubmit={handleInlineAddSubmit}>
+                <div className="qw-inline-add-fields">
+                  <input
+                    type="text"
+                    className="qw-inline-input qw-inline-url-input"
+                    placeholder="Paste public Google Drive folder link or Folder ID..."
+                    value={inlineFolderUrl}
+                    onChange={(e) => {
+                      setInlineFolderUrl(e.target.value);
+                      if (inlineFolderError) setInlineFolderError('');
+                    }}
+                    autoFocus
+                  />
+                  <input
+                    type="text"
+                    className="qw-inline-input qw-inline-name-input"
+                    placeholder="Folder name (optional)"
+                    value={inlineFolderName}
+                    onChange={(e) => setInlineFolderName(e.target.value)}
+                    maxLength={50}
+                  />
+                  <button type="submit" className="qw-btn-gold-sm qw-inline-submit-btn">
+                    <FolderPlus size={14} />
+                    <span>Add & Play</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="qw-btn-icon-subtle"
+                    onClick={() => {
+                      setIsAddFolderOpen(false);
+                      setInlineFolderError('');
+                    }}
+                    aria-label="Close add folder form"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                {inlineFolderError && (
+                  <p className="qw-inline-error">{inlineFolderError}</p>
+                )}
+              </form>
+            )}
+          </div>
+        )}
 
         {/* Prominent Drive Loading Indicator */}
         {isLoadingTracks && (
@@ -294,22 +390,11 @@ export default function TrackList({
                 ? error
                 : searchQuery
                 ? `No results matching "${searchQuery}".`
-                : selectedTag === 'Favorites'
-                ? 'You have not added any Qawwalis to your favorites yet. Click the heart icon on any song to add it here.'
                 : isAuthenticated
-                ? 'Your connected Google Drive folder does not contain any audio files (.mp3, .wav, .m4a) yet. Please upload songs to the folder or switch to another folder.'
-                : 'No tracks available in this category.'}
+                ? 'This Google Drive folder does not contain any audio files (.mp3, .wav, .m4a) yet. Upload songs to the folder or switch to another folder.'
+                : 'No tracks available.'}
             </p>
             <div className="qw-empty-actions">
-              {selectedTag === 'Favorites' && (
-                <button
-                  type="button"
-                  className="qw-btn-gold-sm"
-                  onClick={() => setSelectedTag('All')}
-                >
-                  Show All Songs
-                </button>
-              )}
               {onRefresh && (
                 <button
                   type="button"
@@ -341,10 +426,11 @@ export default function TrackList({
               const isActive = activeTrack?.id === track.id;
               const isThisPlaying = isActive && isPlaying;
               const isFav = favorites.has(track.id);
-              const durationFormatted = formatTime(track.duration || 360);
-              const trackCover = track.cover || '/nusrat-all-songs.jpg';
-              const albumName = track.album || track.genre || 'The Legend';
-              const displayArtist = track.artist && track.artist !== 'Google Drive' ? track.artist : track.title;
+              const durationFormatted = track.duration > 0 ? formatTime(track.duration) : '';
+              const trackCover = '/music-icon.png';
+              const albumName = track.album || track.genre || '';
+              const displayArtist =
+                track.artist && track.artist !== 'Google Drive' ? track.artist : '';
 
               return (
                 <div
@@ -382,7 +468,7 @@ export default function TrackList({
                       alt=""
                       className="qw-row-thumb"
                       onError={(e) => {
-                        e.target.src = '/nusrat-all-songs.jpg';
+                        e.target.src = '/music-icon.png';
                       }}
                     />
                   </div>
@@ -392,17 +478,17 @@ export default function TrackList({
                     <span className={`qw-row-title ${isActive ? 'active-text-gold' : ''}`}>
                       {track.title}
                     </span>
-                    <span className="qw-row-artist">{displayArtist}</span>
+                    {displayArtist && <span className="qw-row-artist">{displayArtist}</span>}
                   </div>
 
-                  {/* Album Name (Desktop) */}
+                  {/* Album / Extra Info (Desktop - blank if none) */}
                   <div className="qw-row-album">
-                    <span className="qw-album-text">{albumName}</span>
+                    {albumName && <span className="qw-album-text">{albumName}</span>}
                   </div>
 
-                  {/* Song Duration */}
+                  {/* Song Duration (blank if unknown) */}
                   <div className="qw-row-duration">
-                    <span>{durationFormatted}</span>
+                    {durationFormatted && <span>{durationFormatted}</span>}
                   </div>
 
                   {/* Favorite / Heart Button */}
@@ -421,8 +507,8 @@ export default function TrackList({
                     >
                       <Heart
                         size={17}
-                        fill={isFav ? '#D9A85B' : 'none'}
-                        stroke={isFav ? '#D9A85B' : 'currentColor'}
+                        fill={isFav ? '#00D8F0' : 'none'}
+                        stroke={isFav ? '#00D8F0' : 'currentColor'}
                       />
                     </button>
                   </div>

@@ -39,10 +39,10 @@ export function getCachedBlobUrl(trackId) {
  * Deduplicates concurrent requests for the same track.
  *
  * @param {Object} track - Track object with id, src, isDemo, etc.
- * @param {string} [token] - Google OAuth access token if streaming from Drive
+ * @param {string|{token?: string, apiKey?: string}} [auth] - OAuth token or auth object if streaming from Drive
  * @returns {Promise<string|null>} Resolves with the blob URL or null on failure
  */
-export function preloadTrack(track, token) {
+export function preloadTrack(track, auth) {
   if (!track || !track.id) return Promise.resolve(null);
 
   // 1. If already cached, return existing blob URL immediately
@@ -57,6 +57,12 @@ export function preloadTrack(track, token) {
     return inFlightRequests.get(track.id);
   }
 
+  const hasDriveAuth = Boolean(
+    typeof auth === 'string'
+      ? auth
+      : (auth?.token || auth?.apiKey || auth?.usePublicProxy)
+  );
+
   // 3. Initiate background download
   const fetchPromise = (async () => {
     try {
@@ -69,11 +75,11 @@ export function preloadTrack(track, token) {
         if (!res.ok) throw new Error(`HTTP ${res.status} fetching demo track`);
         const blob = await res.blob();
         blobUrl = URL.createObjectURL(blob);
-      } else if (token) {
+      } else if (hasDriveAuth) {
         // Preload Google Drive audio binary stream
-        blobUrl = await streamTrackAudio(track.id, token);
+        blobUrl = await streamTrackAudio(track.id, auth);
       } else {
-        // No token available yet for Drive track
+        // No token or API key available yet for Drive track
         return null;
       }
 
@@ -102,10 +108,10 @@ export function preloadTrack(track, token) {
  * Retrieve audio URL for a track, utilizing cache / in-flight requests or fetching directly.
  *
  * @param {Object} track
- * @param {string} [token]
+ * @param {string|{token?: string, apiKey?: string}} [auth]
  * @returns {Promise<string>}
  */
-export async function getTrackAudioUrl(track, token) {
+export async function getTrackAudioUrl(track, auth) {
   if (!track) throw new Error('Track is required');
 
   // Check cache
@@ -122,7 +128,7 @@ export async function getTrackAudioUrl(track, token) {
   }
 
   // Fallback: fetch now
-  return preloadTrack(track, token);
+  return preloadTrack(track, auth);
 }
 
 /**

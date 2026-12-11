@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState } from 'react';
 import {
   Play,
   Pause,
@@ -12,10 +12,8 @@ import {
   Repeat,
   Repeat1,
   Loader2,
-  Sparkles,
 } from 'lucide-react';
 import { formatTime } from '../utils/formatters';
-import { SUFI_MUSIC_QUOTES, getRandomQuote } from '../utils/quotes';
 
 export default function HeroPlayer({
   activeTrack,
@@ -45,120 +43,68 @@ export default function HeroPlayer({
   onToggleFavorite,
 }) {
   const [showVolumePopup, setShowVolumePopup] = useState(false);
-  const [quoteIndex, setQuoteIndex] = useState(0);
-  const [fadeQuote, setFadeQuote] = useState(false);
-  const prevTrackIdRef = useRef(activeTrack?.id);
 
-  const currentQuote = SUFI_MUSIC_QUOTES[quoteIndex] || SUFI_MUSIC_QUOTES[0];
-
-  // Rotate quote when active track changes
-  useEffect(() => {
-    if (activeTrack?.id && activeTrack.id !== prevTrackIdRef.current) {
-      prevTrackIdRef.current = activeTrack.id;
-      setFadeQuote(true);
-      const timer = setTimeout(() => {
-        const next = getRandomQuote(quoteIndex);
-        setQuoteIndex(next.index);
-        setFadeQuote(false);
-      }, 200);
-      return () => clearTimeout(timer);
-    }
-  }, [activeTrack?.id, quoteIndex]);
-
-  // Rotate quote every 35 seconds while playing
-  useEffect(() => {
-    if (!isPlaying) return;
-    const interval = setInterval(() => {
-      setFadeQuote(true);
-      setTimeout(() => {
-        setQuoteIndex((prev) => (prev + 1) % SUFI_MUSIC_QUOTES.length);
-        setFadeQuote(false);
-      }, 250);
-    }, 35000);
-    return () => clearInterval(interval);
-  }, [isPlaying]);
-
-  const handleNextQuote = (e) => {
-    e.stopPropagation();
-    setFadeQuote(true);
-    setTimeout(() => {
-      const next = getRandomQuote(quoteIndex);
-      setQuoteIndex(next.index);
-      setFadeQuote(false);
-    }, 200);
-  };
-
-  let currentTitle = 'Tere Ishq Nachaya';
-  let currentArtist = 'Ustad Nusrat Fateh Ali Khan';
-  let currentCover = '/nusrat-all-songs.jpg';
+  let currentTitle = '';
+  let currentArtist = '';
+  const currentCover = '/music-icon.png';
 
   if (isAuthenticated) {
     if (isLoadingTracks) {
       currentTitle = 'Loading Google Drive Music...';
-      currentArtist = 'Scanning your folder for audio tracks...';
-      currentCover = '/nusrat-all-songs.jpg';
+      currentArtist = '';
     } else if (tracksCount === 0) {
       currentTitle = 'No Music Found in Drive Folder';
-      currentArtist = 'Add MP3 files or choose another folder';
-      currentCover = '/nusrat-all-songs.jpg';
+      currentArtist = '';
     } else if (activeTrack) {
-      currentTitle = activeTrack.title || 'Untitled Track';
-      currentArtist = activeTrack.artist || 'Ustad Nusrat Fateh Ali Khan';
-      currentCover = activeTrack.cover || '/nusrat-all-songs.jpg';
+      currentTitle = activeTrack.title || '';
+      currentArtist = activeTrack.artist && activeTrack.artist !== 'Google Drive' ? activeTrack.artist : '';
     }
   } else if (activeTrack) {
-    currentTitle = activeTrack.title;
-    currentArtist = activeTrack.artist;
-    currentCover = activeTrack.cover || '/nusrat-all-songs.jpg';
+    currentTitle = activeTrack.title || '';
+    currentArtist = activeTrack.artist || '';
   }
 
   const canPlay = !isLoadingTracks && (activeTrack !== null || !isAuthenticated) && (!isAuthenticated || tracksCount > 0);
 
-  const trackDuration = duration || activeTrack?.duration || 372;
+  const trackDuration = duration || activeTrack?.duration || 0;
   const progressPercent = trackDuration > 0
     ? Math.min(100, Math.max(0, (currentTime / trackDuration) * 100))
     : 0;
   const volumePercent = isMuted ? 0 : (volume ?? 1) * 100;
 
   return (
-    <section className="qw-hero-section" aria-label="Sufi Qawwali Hero">
-      {/* Cinematic Mehfil Background Image */}
+    <section className="qw-hero-section" aria-label="Music Hero Section">
+      {/* Moody Violet & Neon Club Background Image */}
       <div className="qw-hero-bg-wrapper">
         <img
-          src="/nusrat-saab.png"
-          alt="Traditional Sufi Qawwali Mehfil"
+          src="/hero-apollo.jpg"
+          alt="Moody purple-lit music deck"
           className="qw-hero-bg-img"
           onError={(e) => {
-            e.target.src = '/hero-player-thumb.jpg';
+            e.target.src = '/nusrat-saab.png';
           }}
         />
-        {/* Subtle Dark Gradients for Readability and Depth */}
+        {/* Royal Violet & Midnight Scrims for Readability */}
         <div className="qw-hero-vignette" />
         <div className="qw-hero-bottom-fade" />
       </div>
 
-      {/* Hero Top-Right: Poetic Sufi Quote (Clean minimal display) */}
-      <div className="qw-hero-quote-stage">
-        <div className="qw-hero-quote-box">
-          {/* Quote Text */}
-          <p className={`qw-hero-quote-text ${fadeQuote ? 'quote-fade' : ''}`}>
-            &ldquo;{currentQuote.quote}&rdquo;
-          </p>
-
-          {/* Quote Attribution & Rotation Button */}
-          <div className="qw-hero-quote-footer">
-            <span className="qw-hero-quote-author">— {currentQuote.author}</span>
-            <button
-              type="button"
-              className="qw-quote-cycle-btn"
-              onClick={handleNextQuote}
-              title="Read another quote"
-              aria-label="Next quote"
-            >
-              <Sparkles size={11} className="sparkle-gold" />
-              <span>New Quote</span>
-            </button>
-          </div>
+      {/* Centered Hero Copy & Electric-Blue CTA (Figma Music Hero Layout) */}
+      <div className="qw-hero-center-stack">
+        <h1 className="qw-hero-headline">Connect on Music Zone</h1>
+        <p className="qw-hero-subtitle">
+          Welcome to Music Zone. Discover, stream, and share a constantly
+          expanding mix of music directly from your Google Drive folders.
+        </p>
+        <div className="qw-hero-cta-row">
+          <button
+            type="button"
+            className="qw-hero-cta-btn"
+            onClick={onTogglePlay}
+            disabled={!canPlay || isStreamLoading}
+          >
+            {isPlaying ? 'Turn off' : 'Turn on'}
+          </button>
         </div>
       </div>
 
@@ -171,10 +117,10 @@ export default function HeroPlayer({
             <div className="qw-player-thumb-wrap">
               <img
                 src={currentCover}
-                alt={currentTitle}
+                alt={currentTitle || 'Music'}
                 className="qw-player-thumb"
                 onError={(e) => {
-                  e.target.src = '/hero-player-thumb.jpg';
+                  e.target.src = '/music-icon.png';
                 }}
               />
               {isPlaying && (
@@ -189,9 +135,11 @@ export default function HeroPlayer({
               <h3 className="qw-player-title" title={currentTitle}>
                 {currentTitle}
               </h3>
-              <p className="qw-player-artist" title={currentArtist}>
-                {currentArtist}
-              </p>
+              {currentArtist && (
+                <p className="qw-player-artist" title={currentArtist}>
+                  {currentArtist}
+                </p>
+              )}
             </div>
           </div>
 
@@ -271,8 +219,8 @@ export default function HeroPlayer({
               >
                 <Heart
                   size={17}
-                  fill={isFavorite ? '#D9A85B' : 'none'}
-                  stroke={isFavorite ? '#D9A85B' : 'currentColor'}
+                  fill={isFavorite ? '#00D8F0' : 'none'}
+                  stroke={isFavorite ? '#00D8F0' : 'currentColor'}
                 />
               </button>
 
@@ -310,7 +258,7 @@ export default function HeroPlayer({
                       onChange={onVolumeChange}
                       aria-label="Volume level"
                       style={{
-                        background: `linear-gradient(to right, #D9A85B ${volumePercent}%, rgba(255, 255, 255, 0.15) ${volumePercent}%)`,
+                        background: `linear-gradient(to right, #006BFF ${volumePercent}%, rgba(255, 255, 255, 0.16) ${volumePercent}%)`,
                       }}
                     />
                   </div>
@@ -336,11 +284,11 @@ export default function HeroPlayer({
                   onTouchEnd={onSeekEnd}
                   aria-label="Seek track"
                   style={{
-                    background: `linear-gradient(to right, #D9A85B ${progressPercent}%, rgba(255, 255, 255, 0.16) ${progressPercent}%)`,
+                    background: `linear-gradient(to right, #006BFF 0%, #00D8F0 ${progressPercent}%, rgba(255, 255, 255, 0.16) ${progressPercent}%)`,
                   }}
                 />
               </div>
-              <span className="qw-time-label">{formatTime(trackDuration)}</span>
+              <span className="qw-time-label">{trackDuration > 0 ? formatTime(trackDuration) : ''}</span>
             </div>
           </div>
         </div>
@@ -352,15 +300,15 @@ export default function HeroPlayer({
             <div className="qw-mobile-track-left">
               <img
                 src={currentCover}
-                alt={currentTitle}
+                alt={currentTitle || 'Music'}
                 className="qw-mobile-thumb"
                 onError={(e) => {
-                  e.target.src = '/hero-player-thumb.jpg';
+                  e.target.src = '/music-icon.png';
                 }}
               />
               <div className="qw-mobile-text">
                 <span className="qw-mobile-title">{currentTitle}</span>
-                <span className="qw-mobile-artist">{currentArtist}</span>
+                {currentArtist && <span className="qw-mobile-artist">{currentArtist}</span>}
               </div>
             </div>
 
@@ -380,8 +328,8 @@ export default function HeroPlayer({
               >
                 <Heart
                   size={18}
-                  fill={isFavorite ? '#D9A85B' : 'none'}
-                  stroke={isFavorite ? '#D9A85B' : 'currentColor'}
+                  fill={isFavorite ? '#00D8F0' : 'none'}
+                  stroke={isFavorite ? '#00D8F0' : 'currentColor'}
                 />
               </button>
             </div>
@@ -459,13 +407,13 @@ export default function HeroPlayer({
                 onTouchEnd={onSeekEnd}
                 aria-label="Seek track"
                 style={{
-                  background: `linear-gradient(to right, #D9A85B ${progressPercent}%, rgba(255, 255, 255, 0.16) ${progressPercent}%)`,
+                  background: `linear-gradient(to right, #006BFF 0%, #00D8F0 ${progressPercent}%, rgba(255, 255, 255, 0.16) ${progressPercent}%)`,
                 }}
               />
             </div>
             <div className="qw-mobile-time-row">
               <span className="qw-time-label">{formatTime(currentTime)}</span>
-              <span className="qw-time-label">{formatTime(trackDuration)}</span>
+              <span className="qw-time-label">{trackDuration > 0 ? formatTime(trackDuration) : ''}</span>
             </div>
           </div>
         </div>

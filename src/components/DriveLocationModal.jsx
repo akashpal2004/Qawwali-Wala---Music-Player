@@ -33,11 +33,6 @@ export default function DriveLocationModal({
     const trimmedName = newLocName.trim();
     const cleanId = extractDriveFolderId(newLocUrl);
 
-    if (!trimmedName) {
-      setFormError('Please enter a name for this music folder location.');
-      return;
-    }
-
     if (!cleanId) {
       setFormError('Please enter a valid Google Drive Folder ID or share link.');
       return;
@@ -51,7 +46,7 @@ export default function DriveLocationModal({
     }
 
     onAddLocation({
-      name: trimmedName,
+      name: trimmedName || `Drive Folder (${cleanId.slice(0, 6)})`,
       folderId: cleanId,
     });
 
@@ -162,13 +157,13 @@ export default function DriveLocationModal({
 
               <div className="form-group">
                 <label className="form-label" htmlFor="loc-name">
-                  Location Name
+                  Location Name (optional)
                 </label>
                 <input
                   id="loc-name"
                   type="text"
                   className="form-input"
-                  placeholder="e.g. Acoustic & Lo-Fi, My MP3 Library"
+                  placeholder="e.g. Evergreen, Acoustic & Lo-Fi"
                   value={newLocName}
                   onChange={(e) => setNewLocName(e.target.value)}
                   maxLength={50}

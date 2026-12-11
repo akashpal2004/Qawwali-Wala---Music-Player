@@ -28,6 +28,42 @@ const ACTIVE_LOCATION_KEY = 'sonic_active_location_id_v2';
 const FAVORITES_STORAGE_KEY = 'qawwali_favorites';
 const CACHED_TRACKS_KEY = 'qw_cached_drive_tracks_v1';
 const ACTIVE_TRACK_ID_KEY = 'qw_active_track_id_v1';
+const DRIVE_API_KEY = import.meta.env.VITE_GOOGLE_API_KEY || '';
+const HAS_PUBLIC_DRIVE_KEY = Boolean(DRIVE_API_KEY);
+const EVERGREEN_FOLDER_ID = '1JlFZ-fhyX84Y4n2Lix-2Ns925LqcWPYY';
+const EVERGREEN_DEFAULT_MIGRATED_KEY = 'mz_evergreen_default_v1';
+
+function getBuiltinLocations(defaultFolderId) {
+  return [
+    {
+      id: 'loc-evergreen',
+      name: 'Evergreen',
+      folderId: EVERGREEN_FOLDER_ID,
+      isDefault: true,
+    },
+    {
+      id: 'loc-default',
+      name: 'Nusrat Saab',
+      folderId: defaultFolderId,
+      isDefault: true,
+    },
+  ];
+}
+
+function normalizeCachedDriveTrack(track) {
+  if (!track) return track;
+  const { artistName, songName } = parseAudioFileMetadata(track.name || track.title);
+  return {
+    ...track,
+    title: songName,
+    artist: artistName,
+    album: track.album && track.album !== 'The Legend' ? track.album : '',
+    genre: '',
+    year: '',
+    duration: typeof track.duration === 'number' && track.duration > 0 ? track.duration : 0,
+    cover: '/music-icon.png',
+  };
+}
 
 export default function App() {
   // Navigation tabs: 'home' | 'explore' | 'library'
@@ -68,37 +104,68 @@ export default function App() {
     });
   }, []);
 
-  // Drive locations state (persisted in localStorage)
+  // Drive locations state (persisted in localStorage, seeded with built-in folders)
   const [locations, setLocations] = useState(() => {
+    const envFolder = import.meta.env.VITE_FOLDER_ID;
+    const defaultFolderId = extractDriveFolderId(envFolder || '1nx4Kh9RYMbz-oveDzui8k74t0NrjAK3w');
+    const builtins = getBuiltinLocations(defaultFolderId);
+
     try {
       const saved = localStorage.getItem(DEFAULT_LOCATIONS_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          let changed = false;
+          // Remove legacy duplicate loc-chill and rename legacy "My Drive Music" -> "Nusrat Saab"
+          const cleaned = parsed
+            .filter((l) => {
+              const isDup = l.id === 'loc-chill' && l.folderId === defaultFolderId;
+              if (isDup) changed = true;
+              return !isDup;
+            })
+            .map((l) => {
+              if (l.id === 'loc-default' && l.name === 'My Drive Music') {
+                changed = true;
+                return { ...l, name: 'Nusrat Saab' };
+              }
+              return l;
+            });
+          const merged = [...cleaned];
+          for (const builtin of builtins) {
+            if (!merged.some((l) => l.folderId === builtin.folderId)) {
+              merged.push(builtin);
+              changed = true;
+            }
+          }
+          if (changed) {
+            localStorage.setItem(DEFAULT_LOCATIONS_KEY, JSON.stringify(merged));
+          }
+          return merged;
+        }
       }
     } catch (e) {
       console.warn('Failed to parse saved locations:', e);
     }
-    const envFolder = import.meta.env.VITE_FOLDER_ID;
-    const defaultFolderId = extractDriveFolderId(envFolder || '1nx4Kh9RYMbz-oveDzui8k74t0NrjAK3w');
-    return [
-      {
-        id: 'loc-default',
-        name: 'My Drive Music',
-        folderId: defaultFolderId,
-        isDefault: true,
-      },
-      {
-        id: 'loc-chill',
-        name: 'Chill & Lo-Fi Lounge',
-        folderId: defaultFolderId,
-        isDefault: false,
-      },
-    ];
+    return builtins;
   });
 
   const [activeLocationId, setActiveLocationId] = useState(() => {
-    return localStorage.getItem(ACTIVE_LOCATION_KEY) || 'loc-default';
+    try {
+      const migrated = localStorage.getItem(EVERGREEN_DEFAULT_MIGRATED_KEY) === '1';
+      const savedActive = localStorage.getItem(ACTIVE_LOCATION_KEY);
+      if (!migrated) {
+        localStorage.setItem(EVERGREEN_DEFAULT_MIGRATED_KEY, '1');
+        if (!savedActive || savedActive === 'loc-default') {
+          localStorage.setItem(ACTIVE_LOCATION_KEY, 'loc-evergreen');
+          localStorage.removeItem(CACHED_TRACKS_KEY);
+          localStorage.removeItem(ACTIVE_TRACK_ID_KEY);
+          return 'loc-evergreen';
+        }
+      }
+      return savedActive || 'loc-evergreen';
+    } catch {
+      return 'loc-evergreen';
+    }
   });
 
   const [isLocationModalOpen, setIsLocationModalOpen] = useState(false);
@@ -110,7 +177,7 @@ export default function App() {
 
   const activeFolderId = activeLocation?.folderId || '';
 
-  // Google Drive Authentication
+  // Google Drive Authentication (optional; public Drive folders work via API key or zero-key proxy)
   const {
     token,
     isAuthenticated,
@@ -120,27 +187,26 @@ export default function App() {
     logout,
   } = useGoogleDriveAuth();
 
+  const hasPublicDriveAccess = HAS_PUBLIC_DRIVE_KEY || Boolean(activeFolderId);
+  const isDriveActive = isAuthenticated || hasPublicDriveAccess;
+  const driveAuth = useMemo(
+    () => ({ token, apiKey: DRIVE_API_KEY, usePublicProxy: true }),
+    [token]
+  );
+
   // Track list state (initialized from cached tracks if available)
   const [driveTracks, setDriveTracks] = useState(() => {
     try {
-      const isConn = localStorage.getItem('qw_gdrive_is_connected_v1') === 'true';
-      if (isConn) {
+      const canUseCachedDrive =
+        localStorage.getItem('qw_gdrive_is_connected_v1') === 'true' ||
+        HAS_PUBLIC_DRIVE_KEY ||
+        Boolean(activeFolderId);
+      if (canUseCachedDrive) {
         const saved = localStorage.getItem(CACHED_TRACKS_KEY);
         if (saved) {
           const parsed = JSON.parse(saved);
           if (Array.isArray(parsed) && parsed.length > 0) {
-            return parsed.map((t) => {
-              if (t.artist === 'Google Drive' || !t.cover || t.cover.includes('cover-tere-ishq')) {
-                const { artistName, songName } = parseAudioFileMetadata(t.name || t.title);
-                return {
-                  ...t,
-                  title: artistName,
-                  artist: songName,
-                  cover: '/nusrat-all-songs.jpg',
-                };
-              }
-              return t;
-            });
+            return parsed.map(normalizeCachedDriveTrack);
           }
         }
       }
@@ -155,24 +221,18 @@ export default function App() {
   // Active track and audio stream state (persists user's selected track)
   const [activeTrack, setActiveTrack] = useState(() => {
     try {
-      const isConn = localStorage.getItem('qw_gdrive_is_connected_v1') === 'true';
-      if (isConn) {
+      const canUseCachedDrive =
+        localStorage.getItem('qw_gdrive_is_connected_v1') === 'true' ||
+        HAS_PUBLIC_DRIVE_KEY ||
+        Boolean(activeFolderId);
+      if (canUseCachedDrive) {
         const savedTracks = localStorage.getItem(CACHED_TRACKS_KEY);
         if (savedTracks) {
           const parsed = JSON.parse(savedTracks);
           if (Array.isArray(parsed) && parsed.length > 0) {
             const savedActiveId = localStorage.getItem(ACTIVE_TRACK_ID_KEY);
-            let found = parsed.find((t) => t.id === savedActiveId) || parsed[0];
-            if (found && (found.artist === 'Google Drive' || !found.cover || found.cover.includes('cover-tere-ishq'))) {
-              const { artistName, songName } = parseAudioFileMetadata(found.name || found.title);
-              found = {
-                ...found,
-                title: artistName,
-                artist: songName,
-                cover: '/nusrat-all-songs.jpg',
-              };
-            }
-            return found;
+            const found = parsed.find((t) => t.id === savedActiveId) || parsed[0];
+            return normalizeCachedDriveTrack(found);
           }
         }
         return null;
@@ -188,6 +248,12 @@ export default function App() {
 
   // Active blob url reference for garbage collection
   const activeBlobUrlRef = useRef(null);
+
+  // Latest activeTrack ref so folder scans don't re-trigger on song switch
+  const activeTrackRef = useRef(activeTrack);
+  useEffect(() => {
+    activeTrackRef.current = activeTrack;
+  }, [activeTrack]);
 
   // Reference for upcoming shuffle track so preloaded track matches next playback
   const upcomingShuffleTrackRef = useRef(null);
@@ -214,15 +280,26 @@ export default function App() {
   };
 
   const handleAddLocation = ({ name, folderId }) => {
+    const cleanId = extractDriveFolderId(folderId);
+    if (!cleanId) return;
+
+    const existing = locations.find((l) => l.folderId === cleanId);
+    if (existing) {
+      handleSelectLocation(existing.id);
+      setIsLocationModalOpen(false);
+      return;
+    }
+
     const newLoc = {
       id: `loc-${Date.now()}`,
-      name,
-      folderId,
+      name: (name || '').trim() || `Drive Folder (${cleanId.slice(0, 6)})`,
+      folderId: cleanId,
       isDefault: false,
     };
     const updated = [...locations, newLoc];
     saveLocations(updated);
     handleSelectLocation(newLoc.id);
+    setIsLocationModalOpen(false);
   };
 
   const handleDeleteLocation = (locId) => {
@@ -253,14 +330,14 @@ export default function App() {
   }, [cleanupCurrentAudioStream]);
 
   /**
-   * Combined tracks list: when connected to Drive, STRICTLY return Drive tracks (never demo tracks!)
+   * Combined tracks list: when Drive is active (via OAuth or API Key), STRICTLY return Drive tracks
    */
   const currentTrackList = useMemo(() => {
-    if (isAuthenticated) {
+    if (isDriveActive) {
       return driveTracks;
     }
     return DEFAULT_DEMO_TRACKS;
-  }, [isAuthenticated, driveTracks]);
+  }, [isDriveActive, driveTracks]);
 
   /**
    * Select and stream track with zero-latency preloaded audio support
@@ -271,9 +348,9 @@ export default function App() {
 
       setActiveTrack(track);
 
-      // SAFETY: If connected to Drive, NEVER allow playing any demo track or wav!
-      if (isAuthenticated && track.isDemo) {
-        console.warn('Blocked demo track playback while connected to Google Drive.');
+      // SAFETY: If Drive mode is active, NEVER allow playing any demo track or wav!
+      if (isDriveActive && track.isDemo) {
+        console.warn('Blocked demo track playback while Google Drive mode is active.');
         setAudioSrc(null);
         return;
       }
@@ -297,9 +374,9 @@ export default function App() {
         return;
       }
 
-      // 2. Demo track when NOT authenticated
+      // 2. Demo track when Drive mode is NOT active
       if (track.isDemo || track.src) {
-        if (!isAuthenticated) {
+        if (!isDriveActive) {
           const src = track.src || '/demo-better-days.wav';
           activeBlobUrlRef.current = src;
           setAudioSrc(src);
@@ -307,11 +384,11 @@ export default function App() {
         return;
       }
 
-      // 3. Stream from Google Drive (await cache / in-flight preload / fetch)
-      if (token) {
+      // 3. Stream from Google Drive (OAuth token, API key, or zero-key public proxy)
+      if (driveAuth.token || driveAuth.apiKey || driveAuth.usePublicProxy) {
         setIsStreamLoading(true);
         try {
-          const blobUrl = await getTrackAudioUrl(track, token);
+          const blobUrl = await getTrackAudioUrl(track, driveAuth);
           if (blobUrl) {
             activeBlobUrlRef.current = blobUrl;
             setAudioSrc(blobUrl);
@@ -329,7 +406,7 @@ export default function App() {
         }
       }
     },
-    [token, isAuthenticated]
+    [driveAuth, isDriveActive]
   );
 
   /**
@@ -438,25 +515,25 @@ export default function App() {
 
     // Small delay (750ms) to ensure current track's playback begins smoothly before preloading
     const timer = setTimeout(() => {
-      preloadTrack(nextTrack, token).catch((err) => {
+      preloadTrack(nextTrack, driveAuth).catch((err) => {
         console.warn('[App] Preloading next track failed:', err);
       });
     }, 750);
 
     return () => clearTimeout(timer);
-  }, [activeTrack, currentTrackList, isShuffle, token]);
+  }, [activeTrack, currentTrackList, isShuffle, driveAuth]);
 
   /**
-   * Fetch tracks from Google Drive
+   * Fetch tracks from Google Drive (OAuth token, API key, or public proxy)
    */
   const loadFolderTracks = useCallback(async () => {
-    if (!token || !activeFolderId) return;
+    if ((!driveAuth.token && !driveAuth.apiKey && !driveAuth.usePublicProxy) || !activeFolderId) return;
 
     setIsLoadingTracks(true);
     setTracksError(null);
 
     try {
-      const files = await fetchDriveAudioFiles(activeFolderId, token);
+      const files = await fetchDriveAudioFiles(activeFolderId, driveAuth);
       setDriveTracks(files);
       try {
         localStorage.setItem(CACHED_TRACKS_KEY, JSON.stringify(files));
@@ -468,8 +545,9 @@ export default function App() {
         setActiveTrack(null);
         cleanupCurrentAudioStream();
       } else {
+        const current = activeTrackRef.current;
         // Auto-select first Drive track if none selected or if on demo track
-        if (!activeTrack || activeTrack.isDemo || !files.some((f) => f.id === activeTrack.id)) {
+        if (!current || current.isDemo || !files.some((f) => f.id === current.id)) {
           handleSelectTrack(files[0]);
         }
       }
@@ -482,12 +560,12 @@ export default function App() {
     } finally {
       setIsLoadingTracks(false);
     }
-  }, [token, activeFolderId, activeTrack, handleSelectTrack, cleanupCurrentAudioStream]);
+  }, [driveAuth, activeFolderId, handleSelectTrack, cleanupCurrentAudioStream]);
 
-  // Handle authentication state changes & folder changes
+  // Handle authentication state changes, API key mode & folder changes
   useEffect(() => {
-    if (isAuthenticated) {
-      if (activeTrack?.isDemo) {
+    if (isDriveActive) {
+      if (activeTrackRef.current?.isDemo) {
         cleanupCurrentAudioStream();
         setActiveTrack(null);
       }
@@ -501,23 +579,23 @@ export default function App() {
       setActiveTrack(DEFAULT_DEMO_TRACKS[0]);
       cleanupCurrentAudioStream();
     }
-  }, [isAuthenticated, activeFolderId]);
+  }, [isDriveActive, isAuthenticated, activeFolderId, loadFolderTracks, cleanupCurrentAudioStream]);
 
   // Safe play toggle that fetches audio if not yet loaded
   const handleTogglePlay = useCallback(() => {
-    if (isAuthenticated && activeTrack?.isDemo) return;
+    if (isDriveActive && activeTrack?.isDemo) return;
     if (!audioSrc && activeTrack) {
       handleSelectTrack(activeTrack);
       return;
     }
     togglePlay();
-  }, [isAuthenticated, audioSrc, activeTrack, handleSelectTrack, togglePlay]);
+  }, [isDriveActive, audioSrc, activeTrack, handleSelectTrack, togglePlay]);
 
   const handleLogout = () => {
     clearAudioCache();
     cleanupCurrentAudioStream();
     setDriveTracks([]);
-    setActiveTrack(DEFAULT_DEMO_TRACKS[0]);
+    setActiveTrack(hasPublicDriveAccess ? null : DEFAULT_DEMO_TRACKS[0]);
     setAudioSrc(null);
     try {
       localStorage.removeItem(CACHED_TRACKS_KEY);
@@ -562,7 +640,34 @@ export default function App() {
         }}
         onLoadedMetadata={() => {
           if (audioRef.current) {
-            setDuration(audioRef.current.duration || 372);
+            const actualDuration = Number.isFinite(audioRef.current.duration)
+              ? audioRef.current.duration
+              : 0;
+            setDuration(actualDuration);
+            if (actualDuration > 0 && activeTrackRef.current?.id) {
+              const targetId = activeTrackRef.current.id;
+              setActiveTrack((prev) =>
+                prev && prev.id === targetId ? { ...prev, duration: actualDuration } : prev
+              );
+              setDriveTracks((prev) => {
+                let changed = false;
+                const next = prev.map((t) => {
+                  if (t.id === targetId && t.duration !== actualDuration) {
+                    changed = true;
+                    return { ...t, duration: actualDuration };
+                  }
+                  return t;
+                });
+                if (changed) {
+                  try {
+                    localStorage.setItem(CACHED_TRACKS_KEY, JSON.stringify(next));
+                  } catch {
+                    // ignore
+                  }
+                }
+                return changed ? next : prev;
+              });
+            }
           }
         }}
         onWaiting={() => setIsBuffering(true)}
@@ -585,6 +690,7 @@ export default function App() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         isAuthenticated={isAuthenticated}
+        hasPublicDriveAccess={hasPublicDriveAccess}
         isLoading={isAuthLoading}
         error={authError}
         onLogin={login}
@@ -607,7 +713,7 @@ export default function App() {
               isBuffering={isBuffering}
               isStreamLoading={isStreamLoading}
               isLoadingTracks={isLoadingTracks}
-              isAuthenticated={isAuthenticated}
+              isAuthenticated={isDriveActive}
               tracksCount={currentTrackList.length}
               currentTime={currentTime}
               duration={duration || activeTrack?.duration || 0}
@@ -638,12 +744,16 @@ export default function App() {
               isLoadingTracks={isLoadingTracks}
               isBuffering={isStreamLoading || isBuffering}
               error={tracksError}
-              isAuthenticated={isAuthenticated}
+              isAuthenticated={isDriveActive}
               onSelectTrack={handleSelectTrack}
               onTogglePlay={handleTogglePlay}
               onRefresh={loadFolderTracks}
               onLogin={login}
               onOpenLocations={() => setIsLocationModalOpen(true)}
+              locations={locations}
+              activeLocationId={activeLocationId}
+              onSelectLocation={handleSelectLocation}
+              onAddLocation={handleAddLocation}
               activeLocationName={activeLocation?.name}
               searchQuery={searchQuery}
               favorites={favorites}
@@ -660,12 +770,16 @@ export default function App() {
             isLoadingTracks={isLoadingTracks}
             isBuffering={isStreamLoading || isBuffering}
             error={tracksError}
-            isAuthenticated={isAuthenticated}
+            isAuthenticated={isDriveActive}
             onSelectTrack={handleSelectTrack}
             onTogglePlay={handleTogglePlay}
             onRefresh={loadFolderTracks}
             onLogin={login}
             onOpenLocations={() => setIsLocationModalOpen(true)}
+            locations={locations}
+            activeLocationId={activeLocationId}
+            onSelectLocation={handleSelectLocation}
+            onAddLocation={handleAddLocation}
             activeLocationName={activeLocation?.name}
             searchQuery={searchQuery}
             favorites={favorites}
@@ -683,7 +797,7 @@ export default function App() {
         isFavorite={favorites.has(activeTrack?.id)}
         onToggleFavorite={handleToggleFavorite}
         showOnDesktop={activeTab !== 'home'}
-        isAuthenticated={isAuthenticated}
+        isAuthenticated={isDriveActive}
       />
 
       {/* Drive Locations Management Modal */}

@@ -94,20 +94,18 @@ export function useAudioPlayback({
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
 
     if (activeTrack) {
-      const artwork = activeTrack.cover
-        ? [
-            { src: activeTrack.cover, sizes: '96x96', type: 'image/jpeg' },
-            { src: activeTrack.cover, sizes: '128x128', type: 'image/jpeg' },
-            { src: activeTrack.cover, sizes: '256x256', type: 'image/jpeg' },
-            { src: activeTrack.cover, sizes: '512x512', type: 'image/jpeg' },
-          ]
-        : [{ src: '/cover-tere-ishq.jpg', sizes: '512x512', type: 'image/jpeg' }];
+      const artworkUrl = activeTrack.cover || '/music-icon.png';
+      const artwork = [
+        { src: artworkUrl, sizes: '96x96', type: 'image/png' },
+        { src: artworkUrl, sizes: '192x192', type: 'image/png' },
+        { src: artworkUrl, sizes: '512x512', type: 'image/png' },
+      ];
 
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: activeTrack.title || 'Unknown Title',
-          artist: activeTrack.artist || 'Sufi Music',
-          album: activeTrack.album || 'Qawwali & Sufi Music',
+          title: activeTrack.title || '',
+          artist: activeTrack.artist || '',
+          album: activeTrack.album || '',
           artwork,
         });
       } catch (e) {

@@ -14,11 +14,12 @@ export default function MiniPlayerBar({
   if (!activeTrack) return null;
   if (isAuthenticated && activeTrack.isDemo) return null;
 
-  const currentTitle = activeTrack.title || 'Tere Ishq Nachaya';
-  const currentArtist = activeTrack.artist && activeTrack.artist !== 'Google Drive'
-    ? activeTrack.artist
-    : (activeTrack.title || 'Ustad Nusrat Fateh Ali Khan');
-  const currentCover = activeTrack.cover || '/nusrat-all-songs.jpg';
+  const currentTitle = activeTrack.title || '';
+  const currentArtist =
+    activeTrack.artist && activeTrack.artist !== 'Google Drive'
+      ? activeTrack.artist
+      : '';
+  const currentCover = '/music-icon.png';
 
   return (
     <aside
@@ -31,15 +32,15 @@ export default function MiniPlayerBar({
         <div className="qw-mini-left">
           <img
             src={currentCover}
-            alt={currentTitle}
+            alt={currentTitle || 'Music'}
             className="qw-mini-thumb"
             onError={(e) => {
-              e.target.src = '/nusrat-all-songs.jpg';
+              e.target.src = '/music-icon.png';
             }}
           />
           <div className="qw-mini-text">
             <span className="qw-mini-title">{currentTitle}</span>
-            <span className="qw-mini-artist">{currentArtist}</span>
+            {currentArtist && <span className="qw-mini-artist">{currentArtist}</span>}
           </div>
         </div>
 
@@ -54,8 +55,8 @@ export default function MiniPlayerBar({
           >
             <Heart
               size={18}
-              fill={isFavorite ? '#D9A85B' : 'none'}
-              stroke={isFavorite ? '#D9A85B' : 'currentColor'}
+              fill={isFavorite ? '#00D8F0' : 'none'}
+              stroke={isFavorite ? '#00D8F0' : 'currentColor'}
             />
           </button>
 

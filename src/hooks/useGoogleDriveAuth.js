@@ -125,12 +125,7 @@ export function useGoogleDriveAuth(customClientId) {
 
   // Initialize the Token Client once GIS is ready and Client ID is available
   useEffect(() => {
-    if (!isGsiReady) return;
-
-    if (!clientId) {
-      setError('VITE_GOOGLE_CLIENT_ID is not configured in your .env file.');
-      return;
-    }
+    if (!isGsiReady || !clientId) return;
 
     try {
       tokenClientRef.current = window.google.accounts.oauth2.initTokenClient({

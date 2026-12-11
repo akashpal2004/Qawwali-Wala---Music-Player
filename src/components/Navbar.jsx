@@ -1,45 +1,15 @@
-import React, { useState, useRef, useEffect } from 'react';
-import {
-  Search,
-  User,
-  FolderOpen,
-  LogOut,
-  Loader2,
-  CheckCircle2,
-  HardDrive,
-  X,
-  Info,
-} from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import { Search, X } from 'lucide-react';
 
 export default function Navbar({
   activeTab,
   onTabChange,
-  isAuthenticated,
-  isLoading,
-  error: _error,
-  onLogin,
-  onLogout,
-  locationsCount,
-  onOpenLocations,
   searchQuery,
   onSearchChange,
   onOpenAbout,
 }) {
-  const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
   const [mobileSearchVisible, setMobileSearchVisible] = useState(false);
-  const dropdownRef = useRef(null);
   const searchInputRef = useRef(null);
-
-  // Close dropdown on outside click
-  useEffect(() => {
-    function handleClickOutside(e) {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target)) {
-        setProfileDropdownOpen(false);
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
 
   const handleSearchFocus = () => {
     if (activeTab !== 'home' && activeTab !== 'explore') {
@@ -50,19 +20,15 @@ export default function Navbar({
   return (
     <header className="qw-navbar">
       <div className="qw-navbar-inner">
-        {/* Left: Brand Logo */}
+        {/* Left: Brand Wordmark (Editorial Cyan Serif matching Figma) */}
         <div
           className="qw-brand-wrap"
           onClick={() => onTabChange('home')}
           role="button"
           tabIndex={0}
-          aria-label="Qawwali Wala Home"
+          aria-label="Music Zone Home"
         >
-          <img
-            src="/logo.png"
-            alt="Qawwali Wala"
-            className="qw-navbar-logo-img"
-          />
+          <span className="qw-brand-wordmark">Music Zone</span>
         </div>
 
         {/* Center: Navigation Links (Home, Explore, About) */}
@@ -92,7 +58,7 @@ export default function Navbar({
           </button>
         </nav>
 
-        {/* Right: Search Bar & Profile Avatar */}
+        {/* Right: Search Bar */}
         <div className="qw-nav-right">
           {/* Desktop Search Bar */}
           <div className="qw-search-bar">
@@ -134,116 +100,6 @@ export default function Navbar({
           >
             <Search size={18} />
           </button>
-
-          {/* User Profile Avatar / Drive Integration Dropdown */}
-          <div className="qw-profile-anchor" ref={dropdownRef}>
-            <button
-              type="button"
-              className={`qw-profile-btn ${isAuthenticated ? 'is-connected' : ''} ${profileDropdownOpen ? 'is-open' : ''}`}
-              onClick={() => setProfileDropdownOpen(!profileDropdownOpen)}
-              title={isAuthenticated ? 'Account Connected' : 'User Account & Drive'}
-              aria-label="Account Settings"
-            >
-              <User size={18} />
-              {isAuthenticated && <span className="qw-online-dot" />}
-            </button>
-
-            {/* Profile & Drive Settings Dropdown */}
-            {profileDropdownOpen && (
-              <div className="qw-profile-dropdown" role="menu">
-                <div className="qw-dropdown-header">
-                  <div className="qw-user-info">
-                    <span className="qw-user-title">Qawwali Wala Member</span>
-                    <span className="qw-user-sub">
-                      {isAuthenticated ? 'Google Drive Connected' : 'Guest Listener'}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="qw-dropdown-divider" />
-
-                <div className="qw-dropdown-body">
-                  {/* Google Drive Status & Connection */}
-                  <div className="qw-dropdown-item-wrap">
-                    {isAuthenticated ? (
-                      <div className="qw-connected-badge">
-                        <CheckCircle2 size={15} className="text-gold" />
-                        <span>Google Drive Connected</span>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="qw-btn-drive-connect"
-                        onClick={() => {
-                          setProfileDropdownOpen(false);
-                          onLogin();
-                        }}
-                        disabled={isLoading}
-                      >
-                        {isLoading ? (
-                          <>
-                            <Loader2 size={15} className="spin-fast" />
-                            <span>Connecting...</span>
-                          </>
-                        ) : (
-                          <>
-                            <HardDrive size={15} />
-                            <span>Connect Google Drive</span>
-                          </>
-                        )}
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Drive Locations Manager */}
-                  <button
-                    type="button"
-                    className="qw-dropdown-item"
-                    onClick={() => {
-                      setProfileDropdownOpen(false);
-                      onOpenLocations();
-                    }}
-                  >
-                    <FolderOpen size={16} />
-                    <span>Drive Folders</span>
-                    {locationsCount > 0 && (
-                      <span className="qw-badge-count">{locationsCount}</span>
-                    )}
-                  </button>
-
-                  {/* About Modal */}
-                  <button
-                    type="button"
-                    className="qw-dropdown-item"
-                    onClick={() => {
-                      setProfileDropdownOpen(false);
-                      onOpenAbout();
-                    }}
-                  >
-                    <Info size={16} />
-                    <span>About Qawwali Wala</span>
-                  </button>
-                </div>
-
-                {isAuthenticated && (
-                  <>
-                    <div className="qw-dropdown-divider" />
-                    <button
-                      type="button"
-                      className="qw-dropdown-item qw-signout-item"
-                      onClick={() => {
-                        setProfileDropdownOpen(false);
-                        onLogout();
-                      }}
-                    >
-                      <LogOut size={16} />
-                      <span>Disconnect & Sign Out</span>
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
         </div>
       </div>
 
