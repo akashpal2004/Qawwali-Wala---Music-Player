@@ -89,23 +89,13 @@ export default function HeroPlayer({
         <div className="qw-hero-bottom-fade" />
       </div>
 
-      {/* Centered Hero Copy & Electric-Blue CTA (Figma Music Hero Layout) */}
+      {/* Centered Hero Copy (Figma Music Hero Layout) */}
       <div className="qw-hero-center-stack">
-        <h1 className="qw-hero-headline">Connect on Music Zone</h1>
+        <h1 className="qw-hero-headline">Music Zone</h1>
         <p className="qw-hero-subtitle">
           Welcome to Music Zone. Discover, stream, and share a constantly
           expanding mix of music directly from your Google Drive folders.
         </p>
-        <div className="qw-hero-cta-row">
-          <button
-            type="button"
-            className="qw-hero-cta-btn"
-            onClick={onTogglePlay}
-            disabled={!canPlay || isStreamLoading}
-          >
-            {isPlaying ? 'Turn off' : 'Turn on'}
-          </button>
-        </div>
       </div>
 
       {/* Minimal Music Player Controls (Overlaid on Hero) */}

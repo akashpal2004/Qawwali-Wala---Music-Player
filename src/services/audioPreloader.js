@@ -9,7 +9,7 @@ import { streamTrackAudio, revokeAudioStream } from './driveService.js';
 // In-memory cache for audio blob URLs: trackId -> { blobUrl, isDemo, timestamp }
 const audioCache = new Map();
 
-// In-flight download promises: trackId -> Promise<string>
+// In-flight download entries: trackId -> { promise: Promise<string|null>, controller: AbortController }
 const inFlightRequests = new Map();
 
 // Maximum number of cached audio blobs to hold simultaneously in RAM
@@ -34,6 +34,29 @@ export function getCachedBlobUrl(trackId) {
   return item ? item.blobUrl : null;
 }
 
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Preload a track's audio in the background without interrupting current playback.
  * Deduplicates concurrent requests for the same track.
@@ -54,7 +77,7 @@ export function preloadTrack(track, auth) {
 
   // 2. If already in flight, reuse the active promise to avoid duplicate downloads
   if (inFlightRequests.has(track.id)) {
-    return inFlightRequests.get(track.id);
+    return inFlightRequests.get(track.id).promise;
   }
 
   const hasDriveAuth = Boolean(
@@ -62,6 +85,8 @@ export function preloadTrack(track, auth) {
       ? auth
       : (auth?.token || auth?.apiKey || auth?.usePublicProxy)
   );
+
+  const controller = new AbortController();
 
   // 3. Initiate background download
   const fetchPromise = (async () => {
@@ -71,15 +96,20 @@ export function preloadTrack(track, auth) {
       if (track.isDemo || track.src) {
         // Preload demo audio file
         const src = track.src || '/demo-better-days.wav';
-        const res = await fetch(src);
+        const res = await fetch(src, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status} fetching demo track`);
         const blob = await res.blob();
         blobUrl = URL.createObjectURL(blob);
       } else if (hasDriveAuth) {
         // Preload Google Drive audio binary stream
-        blobUrl = await streamTrackAudio(track.id, auth);
+        blobUrl = await streamTrackAudio(track.id, auth, controller.signal);
       } else {
         // No token or API key available yet for Drive track
+        return null;
+      }
+
+      if (controller.signal.aborted) {
+        if (blobUrl) revokeAudioStream(blobUrl);
         return null;
       }
 
@@ -93,14 +123,19 @@ export function preloadTrack(track, auth) {
 
       return blobUrl;
     } catch (err) {
-      console.warn(`[AudioPreloader] Preload failed for track "${track.title || track.id}":`, err);
+      if (err?.name !== 'AbortError') {
+        console.warn(`[AudioPreloader] Preload failed for track "${track.title || track.id}":`, err);
+      }
       return null;
     } finally {
-      inFlightRequests.delete(track.id);
+      const currentEntry = inFlightRequests.get(track.id);
+      if (currentEntry && currentEntry.controller === controller) {
+        inFlightRequests.delete(track.id);
+      }
     }
   })();
 
-  inFlightRequests.set(track.id, fetchPromise);
+  inFlightRequests.set(track.id, { promise: fetchPromise, controller });
   return fetchPromise;
 }
 
@@ -109,10 +144,16 @@ export function preloadTrack(track, auth) {
  *
  * @param {Object} track
  * @param {string|{token?: string, apiKey?: string}} [auth]
- * @returns {Promise<string>}
+ * @param {{ signal?: AbortSignal }} [options]
+ * @returns {Promise<string|null>}
  */
-export async function getTrackAudioUrl(track, auth) {
+export async function getTrackAudioUrl(track, auth, options = {}) {
   if (!track) throw new Error('Track is required');
+  const { signal } = options;
+
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
 
   // Check cache
   if (audioCache.has(track.id)) {
@@ -123,12 +164,32 @@ export async function getTrackAudioUrl(track, auth) {
 
   // Check in-flight preloading
   if (inFlightRequests.has(track.id)) {
-    const url = await inFlightRequests.get(track.id);
+    const url = await raceWithSignal(inFlightRequests.get(track.id).promise, signal);
     if (url) return url;
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
   }
 
   // Fallback: fetch now
-  return preloadTrack(track, auth);
+  const promise = preloadTrack(track, auth);
+  return raceWithSignal(promise, signal);
+}
+
+/**
+ * Abort any in-flight background downloads for tracks other than keepTrackIds.
+ * Frees network bandwidth immediately when the user skips quickly on slow connections.
+ *
+ * @param {Array<string>} keepTrackIds
+ */
+export function abortPreloadsExcept(keepTrackIds = []) {
+  const keepSet = new Set(keepTrackIds.filter(Boolean));
+  for (const [trackId, entry] of inFlightRequests.entries()) {
+    if (!keepSet.has(trackId)) {
+      entry.controller.abort();
+      inFlightRequests.delete(trackId);
+    }
+  }
 }
 
 /**
@@ -158,9 +219,12 @@ export function evictOldBlobs(keepTrackIds = []) {
  * Call this when logging out or changing Google Drive folder locations.
  */
 export function clearAudioCache() {
+  for (const [, entry] of inFlightRequests.entries()) {
+    entry.controller.abort();
+  }
+  inFlightRequests.clear();
   for (const [, item] of audioCache.entries()) {
     revokeAudioStream(item.blobUrl);
   }
   audioCache.clear();
-  inFlightRequests.clear();
 }

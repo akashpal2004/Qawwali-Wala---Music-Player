@@ -19,6 +19,7 @@ import {
   getTrackAudioUrl,
   getCachedBlobUrl,
   evictOldBlobs,
+  abortPreloadsExcept,
   clearAudioCache,
 } from './services/audioPreloader';
 import './App.css';
@@ -31,6 +32,7 @@ const ACTIVE_TRACK_ID_KEY = 'qw_active_track_id_v1';
 const DRIVE_API_KEY = import.meta.env.VITE_GOOGLE_API_KEY || '';
 const HAS_PUBLIC_DRIVE_KEY = Boolean(DRIVE_API_KEY);
 const EVERGREEN_FOLDER_ID = '1JlFZ-fhyX84Y4n2Lix-2Ns925LqcWPYY';
+const GHAZALS_FOLDER_ID = '18Ul-XD83Mj4SvYrV90FpVaH2j1VCSJW1';
 const EVERGREEN_DEFAULT_MIGRATED_KEY = 'mz_evergreen_default_v1';
 
 function getBuiltinLocations(defaultFolderId) {
@@ -45,6 +47,12 @@ function getBuiltinLocations(defaultFolderId) {
       id: 'loc-default',
       name: 'Nusrat Saab',
       folderId: defaultFolderId,
+      isDefault: true,
+    },
+    {
+      id: 'loc-ghazals',
+      name: 'Ghazals for sukoon',
+      folderId: GHAZALS_FOLDER_ID,
       isDefault: true,
     },
   ];
@@ -243,13 +251,31 @@ export default function App() {
     return DEFAULT_DEMO_TRACKS[0];
   });
 
-  const [audioSrc, setAudioSrc] = useState(null);
+  const [audioSource, setAudioSource] = useState(null);
   const [isStreamLoading, setIsStreamLoading] = useState(false);
 
-  // Active blob url reference for garbage collection
+  // Active blob url & playback coordination refs
   const activeBlobUrlRef = useRef(null);
+  const audioSourceRef = useRef(null);
+  useEffect(() => {
+    audioSourceRef.current = audioSource;
+  }, [audioSource]);
 
-  // Latest activeTrack ref so folder scans don't re-trigger on song switch
+  const selectionSeqRef = useRef(0);
+  const activeFetchAbortRef = useRef(null);
+  const skipDebounceTimerRef = useRef(null);
+  const pendingSkipTargetRef = useRef(null);
+  const loadingTrackIdRef = useRef(null);
+  const playbackActionsRef = useRef({
+    unlockAudio: () => {},
+    pauseForTrackSwitch: () => {},
+    setDuration: () => {},
+    setCurrentTime: () => {},
+    setIsPlaying: () => {},
+    setIsBuffering: () => {},
+  });
+
+  // Latest activeTrack ref so folder scans and rapid skip clicks never read stale closures
   const activeTrackRef = useRef(activeTrack);
   useEffect(() => {
     activeTrackRef.current = activeTrack;
@@ -312,14 +338,27 @@ export default function App() {
   };
 
   /**
-   * Release object URL memory
+   * Release object URL memory and cancel any in-flight track requests
    */
   const cleanupCurrentAudioStream = useCallback(() => {
+    if (skipDebounceTimerRef.current) {
+      clearTimeout(skipDebounceTimerRef.current);
+      skipDebounceTimerRef.current = null;
+    }
+    pendingSkipTargetRef.current = null;
+    if (activeFetchAbortRef.current) {
+      activeFetchAbortRef.current.abort();
+      activeFetchAbortRef.current = null;
+    }
+    loadingTrackIdRef.current = null;
+    selectionSeqRef.current += 1;
+
     if (activeBlobUrlRef.current) {
       revokeAudioStream(activeBlobUrlRef.current);
       activeBlobUrlRef.current = null;
     }
-    setAudioSrc(null);
+    setAudioSource(null);
+    setIsStreamLoading(false);
   }, []);
 
   useEffect(() => {
@@ -339,21 +378,162 @@ export default function App() {
     return DEFAULT_DEMO_TRACKS;
   }, [isDriveActive, driveTracks]);
 
-  /**
-   * Select and stream track with zero-latency preloaded audio support
-   */
-  const handleSelectTrack = useCallback(
-    async (track) => {
-      if (!track) return;
+  const currentTrackListRef = useRef(currentTrackList);
+  useEffect(() => {
+    currentTrackListRef.current = currentTrackList;
+  }, [currentTrackList]);
 
-      setActiveTrack(track);
+  /**
+   * Resolve and bind the audio stream/blob for a specific track selection requestId.
+   * Rejects stale async completions so superseded tracks never play late.
+   */
+  const loadTrackAudio = useCallback(
+    async (track, requestId, { autoPlay = true, forceBlob = false } = {}) => {
+      if (!track || requestId !== selectionSeqRef.current) return;
 
       // SAFETY: If Drive mode is active, NEVER allow playing any demo track or wav!
       if (isDriveActive && track.isDemo) {
         console.warn('Blocked demo track playback while Google Drive mode is active.');
-        setAudioSrc(null);
+        setAudioSource(null);
+        setIsStreamLoading(false);
         return;
       }
+
+      // 1. Check if already preloaded in memory cache (ZERO-LATENCY INSTANT SWITCH!)
+      const preloadedUrl = getCachedBlobUrl(track.id);
+      if (preloadedUrl) {
+        if (requestId !== selectionSeqRef.current) return;
+        activeBlobUrlRef.current = preloadedUrl;
+        setAudioSource({ url: preloadedUrl, trackId: track.id, requestId, autoPlay });
+        setIsStreamLoading(false);
+        setTracksError(null);
+        evictOldBlobs([track.id]);
+        return;
+      }
+
+      // 2. Demo track when Drive mode is NOT active
+      if (track.isDemo || track.src) {
+        if (!isDriveActive && requestId === selectionSeqRef.current) {
+          const src = track.src || '/demo-better-days.wav';
+          activeBlobUrlRef.current = src;
+          setAudioSource({ url: src, trackId: track.id, requestId, autoPlay });
+          setIsStreamLoading(false);
+          setTracksError(null);
+        }
+        return;
+      }
+
+      // 3. Zero-key public proxy: stream progressively with Range requests so playback starts immediately
+      // and stays synchronous inside user gestures without waiting for a full-file Blob download.
+      if (!forceBlob && !driveAuth.token && !driveAuth.apiKey && driveAuth.usePublicProxy) {
+        if (requestId !== selectionSeqRef.current) return;
+        const proxyUrl = `/api/drive-stream?id=${encodeURIComponent(track.id)}`;
+        activeBlobUrlRef.current = null;
+        setAudioSource({
+          url: proxyUrl,
+          trackId: track.id,
+          requestId,
+          autoPlay,
+          isDirectProxy: true,
+          track,
+        });
+        setIsStreamLoading(false);
+        setTracksError(null);
+        return;
+      }
+
+      // 4. Fetch Blob via Google Drive API (OAuth token, API key, or direct-proxy fallback)
+      if (driveAuth.token || driveAuth.apiKey || driveAuth.usePublicProxy) {
+        const controller = new AbortController();
+        activeFetchAbortRef.current = controller;
+        loadingTrackIdRef.current = track.id;
+        setIsStreamLoading(true);
+        try {
+          const blobUrl = await getTrackAudioUrl(track, driveAuth, {
+            signal: controller.signal,
+          });
+          if (requestId !== selectionSeqRef.current || controller.signal.aborted) {
+            return;
+          }
+          if (blobUrl) {
+            activeBlobUrlRef.current = blobUrl;
+            setAudioSource({
+              url: blobUrl,
+              trackId: track.id,
+              requestId,
+              autoPlay,
+              isBlobFallback: forceBlob,
+            });
+            setTracksError(null);
+            evictOldBlobs([track.id]);
+          } else {
+            throw new Error('Unable to retrieve audio stream');
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' || requestId !== selectionSeqRef.current) {
+            return;
+          }
+          console.error(`Failed to stream track "${track.title}":`, err);
+          setTracksError(`Failed to stream "${track.title}". Check folder permissions.`);
+          setAudioSource(null);
+        } finally {
+          if (activeFetchAbortRef.current === controller) {
+            activeFetchAbortRef.current = null;
+          }
+          if (requestId === selectionSeqRef.current) {
+            loadingTrackIdRef.current = null;
+            setIsStreamLoading(false);
+          }
+        }
+      }
+    },
+    [driveAuth, isDriveActive]
+  );
+
+  /**
+   * Select and stream track with cancellation, rapid-skip debounce, and gesture unlocking
+   */
+  const handleSelectTrack = useCallback(
+    (track, { autoPlay = true, isUserGesture = true, debounceMs = 0 } = {}) => {
+      if (!track) return;
+
+      const isAlreadyCached = Boolean(getCachedBlobUrl(track.id)) || Boolean(track.isDemo || track.src);
+      const isDirectProxyReady =
+        !isAlreadyCached && !driveAuth.token && !driveAuth.apiKey && driveAuth.usePublicProxy;
+
+      if (isUserGesture) {
+        const needsAsyncWait = debounceMs > 0 || (!isAlreadyCached && !isDirectProxyReady);
+        playbackActionsRef.current.unlockAudio({ primeElement: needsAsyncWait });
+      }
+
+      // If this exact track is already actively downloading and not debounced, avoid restarting its download
+      if (
+        debounceMs === 0 &&
+        loadingTrackIdRef.current === track.id &&
+        activeTrackRef.current?.id === track.id &&
+        !pendingSkipTargetRef.current
+      ) {
+        return;
+      }
+
+      if (skipDebounceTimerRef.current) {
+        clearTimeout(skipDebounceTimerRef.current);
+        skipDebounceTimerRef.current = null;
+      }
+      pendingSkipTargetRef.current = null;
+
+      if (activeFetchAbortRef.current) {
+        activeFetchAbortRef.current.abort();
+        activeFetchAbortRef.current = null;
+      }
+      loadingTrackIdRef.current = null;
+      abortPreloadsExcept([track.id]);
+
+      const requestId = ++selectionSeqRef.current;
+      const isSwitchingTrack = activeTrackRef.current?.id !== track.id;
+
+      activeTrackRef.current = track;
+      setActiveTrack(track);
 
       if (!track.isDemo) {
         try {
@@ -363,96 +543,98 @@ export default function App() {
         }
       }
 
-      // 1. Check if already preloaded in memory cache (ZERO-LATENCY INSTANT SWITCH!)
-      const preloadedUrl = getCachedBlobUrl(track.id);
-      if (preloadedUrl) {
-        activeBlobUrlRef.current = preloadedUrl;
-        setAudioSrc(preloadedUrl);
-        setIsStreamLoading(false);
+      if (isSwitchingTrack || autoPlay) {
+        playbackActionsRef.current.pauseForTrackSwitch();
+        playbackActionsRef.current.setDuration(track.duration || 0);
         setTracksError(null);
-        evictOldBlobs([track.id]);
-        return;
       }
 
-      // 2. Demo track when Drive mode is NOT active
-      if (track.isDemo || track.src) {
-        if (!isDriveActive) {
-          const src = track.src || '/demo-better-days.wav';
-          activeBlobUrlRef.current = src;
-          setAudioSrc(src);
-        }
-        return;
-      }
-
-      // 3. Stream from Google Drive (OAuth token, API key, or zero-key public proxy)
-      if (driveAuth.token || driveAuth.apiKey || driveAuth.usePublicProxy) {
+      if (debounceMs > 0) {
         setIsStreamLoading(true);
-        try {
-          const blobUrl = await getTrackAudioUrl(track, driveAuth);
-          if (blobUrl) {
-            activeBlobUrlRef.current = blobUrl;
-            setAudioSrc(blobUrl);
-            setTracksError(null);
-            evictOldBlobs([track.id]);
-          } else {
-            throw new Error('Unable to retrieve audio stream');
+        pendingSkipTargetRef.current = { track, requestId, autoPlay };
+        skipDebounceTimerRef.current = setTimeout(() => {
+          skipDebounceTimerRef.current = null;
+          pendingSkipTargetRef.current = null;
+          if (requestId === selectionSeqRef.current) {
+            loadTrackAudio(track, requestId, { autoPlay });
           }
-        } catch (err) {
-          console.error(`Failed to stream track "${track.title}":`, err);
-          setTracksError(`Failed to stream "${track.title}". Check folder permissions.`);
-          setAudioSrc(null);
-        } finally {
-          setIsStreamLoading(false);
-        }
+        }, debounceMs);
+        return;
       }
+
+      loadTrackAudio(track, requestId, { autoPlay });
     },
-    [driveAuth, isDriveActive]
+    [driveAuth, loadTrackAudio]
   );
 
   /**
-   * Skip Next - Uses preloaded track for seamless transition
+   * Skip Next - Uses activeTrackRef and debounces rapid taps so intermediate songs don't flash-play
    */
   const handleNextTrack = useCallback(
-    (isShuffleMode = false) => {
-      if (currentTrackList.length === 0) return;
-      const currentIndex = currentTrackList.findIndex((t) => t.id === activeTrack?.id);
+    (isShuffleMode = false, options = {}) => {
+      const list = currentTrackListRef.current;
+      if (list.length === 0) return;
 
-      if (isShuffleMode && currentTrackList.length > 1) {
+      const current = activeTrackRef.current;
+      const currentIndex = list.findIndex((t) => t.id === current?.id);
+      const debounceMs = options?.immediate ? 0 : 280;
+
+      if (isShuffleMode && list.length > 1) {
         let targetTrack = upcomingShuffleTrackRef.current;
-        if (!targetTrack || targetTrack.id === activeTrack?.id) {
-          const pool = currentTrackList.filter((t) => t.id !== activeTrack?.id);
+        if (!targetTrack || targetTrack.id === current?.id) {
+          const pool = list.filter((t) => t.id !== current?.id);
           targetTrack = pool[Math.floor(Math.random() * pool.length)];
         }
         upcomingShuffleTrackRef.current = null;
-        handleSelectTrack(targetTrack);
+        handleSelectTrack(targetTrack, {
+          autoPlay: true,
+          isUserGesture: !options?.immediate,
+          debounceMs,
+        });
         return;
       }
 
-      const nextIndex = (currentIndex + 1) % currentTrackList.length;
-      handleSelectTrack(currentTrackList[nextIndex]);
+      const nextIndex = (currentIndex + 1) % list.length;
+      handleSelectTrack(list[nextIndex], {
+        autoPlay: true,
+        isUserGesture: !options?.immediate,
+        debounceMs,
+      });
     },
-    [currentTrackList, activeTrack, handleSelectTrack]
+    [handleSelectTrack]
   );
 
   /**
-   * Skip Previous
+   * Skip Previous - Uses activeTrackRef and debounces rapid taps
    */
   const handlePreviousTrack = useCallback(
-    (isShuffleMode = false) => {
-      if (currentTrackList.length === 0) return;
-      const currentIndex = currentTrackList.findIndex((t) => t.id === activeTrack?.id);
+    (isShuffleMode = false, options = {}) => {
+      const list = currentTrackListRef.current;
+      if (list.length === 0) return;
 
-      if (isShuffleMode && currentTrackList.length > 1) {
-        const pool = currentTrackList.filter((t) => t.id !== activeTrack?.id);
+      const current = activeTrackRef.current;
+      const currentIndex = list.findIndex((t) => t.id === current?.id);
+      const debounceMs = options?.immediate ? 0 : 280;
+
+      if (isShuffleMode && list.length > 1) {
+        const pool = list.filter((t) => t.id !== current?.id);
         const randomTrack = pool[Math.floor(Math.random() * pool.length)];
-        handleSelectTrack(randomTrack);
+        handleSelectTrack(randomTrack, {
+          autoPlay: true,
+          isUserGesture: !options?.immediate,
+          debounceMs,
+        });
         return;
       }
 
-      const prevIndex = (currentIndex - 1 + currentTrackList.length) % currentTrackList.length;
-      handleSelectTrack(currentTrackList[prevIndex]);
+      const prevIndex = (currentIndex - 1 + list.length) % list.length;
+      handleSelectTrack(list[prevIndex], {
+        autoPlay: true,
+        isUserGesture: !options?.immediate,
+        debounceMs,
+      });
     },
-    [currentTrackList, activeTrack, handleSelectTrack]
+    [handleSelectTrack]
   );
 
   // Audio Playback Hook with Call Interruption Recovery & MediaSession
@@ -480,21 +662,37 @@ export default function App() {
     handleTrackEnded,
     handleAudioPlay,
     handleAudioPause,
+    unlockAudio,
+    pauseForTrackSwitch,
     isSeekingRef,
+    isPrimingAudioRef,
   } = useAudioPlayback({
-    audioSrc,
+    audioSource,
     activeTrack,
     onNextTrack: handleNextTrack,
     onPreviousTrack: handlePreviousTrack,
   });
 
+  useEffect(() => {
+    playbackActionsRef.current = {
+      unlockAudio,
+      pauseForTrackSwitch,
+      setDuration,
+      setCurrentTime,
+      setIsPlaying,
+      setIsBuffering,
+    };
+  }, [unlockAudio, pauseForTrackSwitch, setDuration, setCurrentTime, setIsPlaying, setIsBuffering]);
+
   /**
    * PRELOAD NEXT SONG IN BACKGROUND:
-   * While the current song is playing, automatically preload the upcoming song
-   * into memory so when the current song ends, the next song plays instantly!
+   * Only starts once the current track is actively playing and settled so it doesn't
+   * steal bandwidth from the current track on slow mobile connections.
    */
   useEffect(() => {
-    if (!activeTrack || currentTrackList.length <= 1) return;
+    if (!activeTrack || currentTrackList.length <= 1 || !isPlaying || isBuffering || isStreamLoading) {
+      return;
+    }
 
     let nextTrack = null;
     if (isShuffle && currentTrackList.length > 1) {
@@ -513,15 +711,15 @@ export default function App() {
 
     if (!nextTrack || nextTrack.id === activeTrack.id) return;
 
-    // Small delay (750ms) to ensure current track's playback begins smoothly before preloading
+    // Wait 1.5s after playback stabilizes before background preloading
     const timer = setTimeout(() => {
       preloadTrack(nextTrack, driveAuth).catch((err) => {
         console.warn('[App] Preloading next track failed:', err);
       });
-    }, 750);
+    }, 1500);
 
     return () => clearTimeout(timer);
-  }, [activeTrack, currentTrackList, isShuffle, driveAuth]);
+  }, [activeTrack, currentTrackList, isShuffle, driveAuth, isPlaying, isBuffering, isStreamLoading]);
 
   /**
    * Fetch tracks from Google Drive (OAuth token, API key, or public proxy)
@@ -546,9 +744,9 @@ export default function App() {
         cleanupCurrentAudioStream();
       } else {
         const current = activeTrackRef.current;
-        // Auto-select first Drive track if none selected or if on demo track
+        // Auto-select first Drive track if none selected or if on demo track (without forcing illegal autoplay)
         if (!current || current.isDemo || !files.some((f) => f.id === current.id)) {
-          handleSelectTrack(files[0]);
+          handleSelectTrack(files[0], { autoPlay: false, isUserGesture: false });
         }
       }
     } catch (err) {
@@ -581,22 +779,35 @@ export default function App() {
     }
   }, [isDriveActive, isAuthenticated, activeFolderId, loadFolderTracks, cleanupCurrentAudioStream]);
 
-  // Safe play toggle that fetches audio if not yet loaded
+  // Safe play toggle that fetches/flushes audio if not yet loaded for activeTrack
   const handleTogglePlay = useCallback(() => {
     if (isDriveActive && activeTrack?.isDemo) return;
-    if (!audioSrc && activeTrack) {
-      handleSelectTrack(activeTrack);
+
+    if (pendingSkipTargetRef.current) {
+      const pending = pendingSkipTargetRef.current;
+      if (skipDebounceTimerRef.current) {
+        clearTimeout(skipDebounceTimerRef.current);
+        skipDebounceTimerRef.current = null;
+      }
+      pendingSkipTargetRef.current = null;
+      unlockAudio({ primeElement: Boolean(driveAuth.token) });
+      loadTrackAudio(pending.track, pending.requestId, { autoPlay: true });
+      return;
+    }
+
+    const currentSource = audioSourceRef.current;
+    if ((!currentSource || currentSource.trackId !== activeTrack?.id) && activeTrack) {
+      handleSelectTrack(activeTrack, { autoPlay: true, isUserGesture: true });
       return;
     }
     togglePlay();
-  }, [isDriveActive, audioSrc, activeTrack, handleSelectTrack, togglePlay]);
+  }, [isDriveActive, activeTrack, driveAuth.token, unlockAudio, loadTrackAudio, handleSelectTrack, togglePlay]);
 
   const handleLogout = () => {
     clearAudioCache();
     cleanupCurrentAudioStream();
     setDriveTracks([]);
     setActiveTrack(hasPublicDriveAccess ? null : DEFAULT_DEMO_TRACKS[0]);
-    setAudioSrc(null);
     try {
       localStorage.removeItem(CACHED_TRACKS_KEY);
       localStorage.removeItem(ACTIVE_TRACK_ID_KEY);
@@ -634,44 +845,50 @@ export default function App() {
         ref={audioRef}
         preload="auto"
         onTimeUpdate={() => {
+          if (isPrimingAudioRef.current) return;
           if (!isSeekingRef.current && audioRef.current) {
             setCurrentTime(audioRef.current.currentTime);
           }
         }}
         onLoadedMetadata={() => {
-          if (audioRef.current) {
-            const actualDuration = Number.isFinite(audioRef.current.duration)
-              ? audioRef.current.duration
-              : 0;
-            setDuration(actualDuration);
-            if (actualDuration > 0 && activeTrackRef.current?.id) {
-              const targetId = activeTrackRef.current.id;
-              setActiveTrack((prev) =>
-                prev && prev.id === targetId ? { ...prev, duration: actualDuration } : prev
-              );
-              setDriveTracks((prev) => {
-                let changed = false;
-                const next = prev.map((t) => {
-                  if (t.id === targetId && t.duration !== actualDuration) {
-                    changed = true;
-                    return { ...t, duration: actualDuration };
-                  }
-                  return t;
-                });
-                if (changed) {
-                  try {
-                    localStorage.setItem(CACHED_TRACKS_KEY, JSON.stringify(next));
-                  } catch {
-                    // ignore
-                  }
+          if (isPrimingAudioRef.current || !audioRef.current) return;
+          if (audioSourceRef.current?.trackId !== activeTrackRef.current?.id) return;
+
+          const actualDuration = Number.isFinite(audioRef.current.duration)
+            ? audioRef.current.duration
+            : 0;
+          setDuration(actualDuration);
+          if (actualDuration > 0 && activeTrackRef.current?.id) {
+            const targetId = activeTrackRef.current.id;
+            setActiveTrack((prev) =>
+              prev && prev.id === targetId ? { ...prev, duration: actualDuration } : prev
+            );
+            setDriveTracks((prev) => {
+              let changed = false;
+              const next = prev.map((t) => {
+                if (t.id === targetId && t.duration !== actualDuration) {
+                  changed = true;
+                  return { ...t, duration: actualDuration };
                 }
-                return changed ? next : prev;
+                return t;
               });
-            }
+              if (changed) {
+                try {
+                  localStorage.setItem(CACHED_TRACKS_KEY, JSON.stringify(next));
+                } catch {
+                  // ignore
+                }
+              }
+              return changed ? next : prev;
+            });
           }
         }}
-        onWaiting={() => setIsBuffering(true)}
+        onWaiting={() => {
+          if (isPrimingAudioRef.current) return;
+          setIsBuffering(true);
+        }}
         onPlaying={() => {
+          if (isPrimingAudioRef.current) return;
           setIsBuffering(false);
           setIsPlaying(true);
         }}
@@ -679,9 +896,30 @@ export default function App() {
         onPause={handleAudioPause}
         onEnded={handleTrackEnded}
         onError={(e) => {
+          if (isPrimingAudioRef.current) return;
+          if (!audioRef.current?.getAttribute('src')) return;
           console.warn('Audio playback error:', e);
+
+          const currentSrc = audioSourceRef.current;
+          if (
+            currentSrc?.isDirectProxy &&
+            !currentSrc?.isBlobFallback &&
+            currentSrc?.track &&
+            currentSrc.requestId === selectionSeqRef.current
+          ) {
+            loadTrackAudio(currentSrc.track, currentSrc.requestId, {
+              autoPlay: currentSrc.autoPlay !== false,
+              forceBlob: true,
+            });
+            return;
+          }
+
           setIsBuffering(false);
           setIsPlaying(false);
+          setAudioSource(null);
+          if (activeTrackRef.current?.title) {
+            setTracksError(`Failed to play "${activeTrackRef.current.title}". Tap play to retry.`);
+          }
         }}
       />
 

@@ -234,6 +234,13 @@ export async function streamPublicDriveFile(fileId, req, res) {
   }
 
   const nodeStream = Readable.fromWeb(upstream.body);
+  const cleanupStream = () => {
+    if (!nodeStream.destroyed) {
+      nodeStream.destroy();
+    }
+  };
+  req.on('close', cleanupStream);
+  res.on('close', cleanupStream);
   nodeStream.on('error', () => {
     if (!res.writableEnded) res.end();
   });

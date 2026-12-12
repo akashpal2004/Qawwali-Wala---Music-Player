@@ -1,14 +1,21 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 
+// 50ms silent WAV used only to unlock HTML5 <audio> on the first user gesture before async loading
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+// Keep trying to resume after call/audio-focus interruptions for up to 60 minutes
+const MAX_INTERRUPTION_RECOVERY_MS = 60 * 60 * 1000;
+
 /**
  * Custom hook managing HTML5 audio playback with:
- * 1. Gapless / preloaded next song playback support
- * 2. Automatic resumption after incoming phone calls, audio focus loss, or interruptions
+ * 1. Race-free track switching & user-gesture audio unlocking
+ * 2. Automatic resumption after incoming/outgoing phone calls, audio focus loss, or interruptions
  * 3. Media Session API (lock-screen & bluetooth controls)
  * 4. Audio Session API (declaring 'playback' category for mobile OS audio routing)
  */
 export function useAudioPlayback({
-  audioSrc,
+  audioSource,
   activeTrack,
   onNextTrack,
   onPreviousTrack,
@@ -26,68 +33,271 @@ export function useAudioPlayback({
   const [isShuffle, setIsShuffle] = useState(false);
   const isSeekingRef = useRef(false);
 
-  // Distinguish explicit user pause from system interruptions (phone calls, audio focus loss)
-  const userInitiatedPauseRef = useRef(false);
+  // Playback & interruption tracking refs
+  const userInitiatedPauseRef = useRef(true);
   const wasInterruptedRef = useRef(false);
-  const recoveryIntervalRef = useRef(null);
+  const interruptedAtRef = useRef(0);
+  const recoveryTimerRef = useRef(null);
+  const burstTimersRef = useRef([]);
+  const isResumeInFlightRef = useRef(false);
+  const isPlayingRef = useRef(false);
+  const isShuffleRef = useRef(false);
+  const currentAudioUrlRef = useRef(null);
+  const lastKnownTimeRef = useRef(0);
+  const playSequenceRef = useRef(0);
+  const suppressPauseInterruptionRef = useRef(false);
+  const isPrimingAudioRef = useRef(false);
+  const hasUnlockedAudioRef = useRef(false);
+  const audioCtxRef = useRef(null);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  useEffect(() => {
+    isShuffleRef.current = isShuffle;
+  }, [isShuffle]);
+
+  useEffect(() => {
+    lastKnownTimeRef.current = currentTime;
+  }, [currentTime]);
+
+  const clearBurstTimers = useCallback(() => {
+    if (burstTimersRef.current.length > 0) {
+      for (const timerId of burstTimersRef.current) {
+        clearTimeout(timerId);
+      }
+      burstTimersRef.current = [];
+    }
+  }, []);
 
   const stopInterruptionRecovery = useCallback(() => {
-    if (recoveryIntervalRef.current) {
-      clearInterval(recoveryIntervalRef.current);
-      recoveryIntervalRef.current = null;
+    if (recoveryTimerRef.current) {
+      clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = null;
+    }
+    clearBurstTimers();
+  }, [clearBurstTimers]);
+
+  /**
+   * Attempt to resume audio after an OS interruption (e.g., phone call disconnect).
+   */
+  const attemptResumePlayback = useCallback(() => {
+    const audio = audioRef.current;
+    if (
+      !audio ||
+      !wasInterruptedRef.current ||
+      userInitiatedPauseRef.current ||
+      !audio.paused ||
+      isResumeInFlightRef.current ||
+      !currentAudioUrlRef.current
+    ) {
+      return;
+    }
+
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+
+    // If the <audio> element errored while backgrounded/during call, reload at last known timestamp
+    if (audio.error) {
+      const resumeTime = lastKnownTimeRef.current || 0;
+      const targetUrl = currentAudioUrlRef.current;
+      isPrimingAudioRef.current = false;
+      audio.src = targetUrl;
+      const restoreSeek = () => {
+        if (resumeTime > 0 && Number.isFinite(audio.duration) && resumeTime < audio.duration) {
+          try {
+            audio.currentTime = resumeTime;
+          } catch {
+            // ignore seek error before ready
+          }
+        }
+      };
+      audio.addEventListener('loadedmetadata', restoreSeek, { once: true });
+    }
+
+    isResumeInFlightRef.current = true;
+    const playPromise = audio.play();
+    if (playPromise !== undefined) {
+      playPromise
+        .then(() => {
+          isResumeInFlightRef.current = false;
+          wasInterruptedRef.current = false;
+          interruptedAtRef.current = 0;
+          setIsPlaying(true);
+          setIsBuffering(false);
+          stopInterruptionRecovery();
+          if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            navigator.mediaSession.playbackState = 'playing';
+          }
+        })
+        .catch(() => {
+          isResumeInFlightRef.current = false;
+          // Normal while phone call or external audio is actively holding focus.
+        });
+    } else {
+      isResumeInFlightRef.current = false;
+    }
+  }, [stopInterruptionRecovery]);
+
+  /**
+   * Adaptive recovery loop: polls while an interruption (e.g. phone call) is active,
+   * supporting long calls (up to 60 minutes) without giving up after 60s.
+   */
+  const startInterruptionRecovery = useCallback(() => {
+    if (recoveryTimerRef.current) {
+      clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = null;
+    }
+
+    if (!interruptedAtRef.current) {
+      interruptedAtRef.current = Date.now();
+    }
+
+    const scheduleNext = () => {
+      const audio = audioRef.current;
+      if (
+        !audio ||
+        !wasInterruptedRef.current ||
+        userInitiatedPauseRef.current ||
+        !audio.paused ||
+        !currentAudioUrlRef.current
+      ) {
+        stopInterruptionRecovery();
+        return;
+      }
+
+      const elapsed = Date.now() - interruptedAtRef.current;
+      if (elapsed > MAX_INTERRUPTION_RECOVERY_MS) {
+        stopInterruptionRecovery();
+        return;
+      }
+
+      const delay = elapsed < 120000 ? 1500 : 2500;
+      recoveryTimerRef.current = setTimeout(() => {
+        recoveryTimerRef.current = null;
+        attemptResumePlayback();
+        if (wasInterruptedRef.current && !userInitiatedPauseRef.current) {
+          scheduleNext();
+        }
+      }, delay);
+    };
+
+    scheduleNext();
+  }, [attemptResumePlayback, stopInterruptionRecovery]);
+
+  /**
+   * Immediate + delayed retry burst when returning from a call or audio route change,
+   * since OS telecom stacks often release audio focus 300-1500ms after UI visibility changes.
+   */
+  const triggerResumeBurst = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || !wasInterruptedRef.current || userInitiatedPauseRef.current || !audio.paused) {
+      return;
+    }
+
+    attemptResumePlayback();
+    clearBurstTimers();
+
+    const delays = [400, 1000, 2000];
+    burstTimersRef.current = delays.map((ms) =>
+      setTimeout(() => {
+        attemptResumePlayback();
+      }, ms)
+    );
+
+    if (!recoveryTimerRef.current) {
+      startInterruptionRecovery();
+    }
+  }, [attemptResumePlayback, clearBurstTimers, startInterruptionRecovery]);
+
+  /**
+   * Call synchronously inside user click/tap handlers before any async fetch or debounce
+   * so mobile browsers keep the <audio> element unlocked for playback.
+   */
+  const unlockAudio = useCallback(({ primeElement = false } = {}) => {
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+
+    const audio = audioRef.current;
+    if (!audio || hasUnlockedAudioRef.current || !primeElement) return;
+
+    try {
+      isPrimingAudioRef.current = true;
+      audio.src = SILENT_WAV_DATA_URI;
+      const p = audio.play();
+      if (p !== undefined) {
+        p.then(() => {
+          hasUnlockedAudioRef.current = true;
+        }).catch(() => {});
+      }
+    } catch {
+      // ignore priming failure
     }
   }, []);
 
   /**
-   * Periodic recovery loop: When an interruption (e.g. phone call) occurs,
-   * attempts to resume playback as soon as the operating system releases audio focus.
+   * Immediately silence the current track when switching songs so old audio
+   * never lingers while a new track loads, without triggering call-interruption recovery.
    */
-  const startInterruptionRecovery = useCallback(() => {
+  const pauseForTrackSwitch = useCallback(() => {
+    const audio = audioRef.current;
+    playSequenceRef.current += 1;
+    userInitiatedPauseRef.current = true;
+    wasInterruptedRef.current = false;
+    interruptedAtRef.current = 0;
     stopInterruptionRecovery();
 
-    let attempts = 0;
-    const maxAttempts = 40; // Poll every 1.5s for up to 60 seconds
-
-    recoveryIntervalRef.current = setInterval(() => {
-      attempts += 1;
-      const audio = audioRef.current;
-
-      // Stop if user manually clicked pause or audio already resumed or component unmounted
-      if (!audio || !wasInterruptedRef.current || userInitiatedPauseRef.current || !audio.paused) {
-        stopInterruptionRecovery();
-        return;
+    if (audio) {
+      if (!audio.paused) {
+        suppressPauseInterruptionRef.current = true;
+        audio.pause();
       }
-
-      if (attempts > maxAttempts) {
-        stopInterruptionRecovery();
-        return;
-      }
-
-      // Try resuming
-      audio
-        .play()
-        .then(() => {
-          wasInterruptedRef.current = false;
-          setIsPlaying(true);
-          stopInterruptionRecovery();
-        })
-        .catch(() => {
-          // Normal while phone call / external audio is actively holding focus.
-          // Will succeed on subsequent check once call is cut / ended.
-        });
-    }, 1500);
-  }, [stopInterruptionRecovery]);
-
-  // Declare OS Audio Session category as 'playback' (iOS Safari / modern browsers)
-  useEffect(() => {
-    if (typeof navigator !== 'undefined' && 'audioSession' in navigator) {
       try {
-        navigator.audioSession.type = 'playback';
-      } catch (e) {
-        console.warn('[AudioPlayback] Failed to set audioSession type:', e);
+        audio.currentTime = 0;
+      } catch {
+        // ignore if media not yet seekable
       }
     }
-  }, []);
+
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setCurrentTime(0);
+    lastKnownTimeRef.current = 0;
+  }, [stopInterruptionRecovery]);
+
+  // Declare OS Audio Session category as 'playback' and listen for state changes (iOS Safari / WebKit)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('audioSession' in navigator)) return;
+
+    const session = navigator.audioSession;
+    try {
+      session.type = 'playback';
+    } catch (e) {
+      console.warn('[AudioPlayback] Failed to set audioSession type:', e);
+    }
+
+    if (typeof session.addEventListener !== 'function') return;
+
+    const handleSessionStateChange = () => {
+      if (session.state === 'interrupted') {
+        if (!userInitiatedPauseRef.current && currentAudioUrlRef.current) {
+          wasInterruptedRef.current = true;
+          if (!interruptedAtRef.current) interruptedAtRef.current = Date.now();
+          startInterruptionRecovery();
+        }
+      } else if (wasInterruptedRef.current && !userInitiatedPauseRef.current) {
+        triggerResumeBurst();
+      }
+    };
+
+    session.addEventListener('statechange', handleSessionStateChange);
+    return () => {
+      session.removeEventListener('statechange', handleSessionStateChange);
+    };
+  }, [startInterruptionRecovery, triggerResumeBurst]);
 
   // Update Media Session API metadata for lock-screen, car stereo, and notification shade
   useEffect(() => {
@@ -114,41 +324,78 @@ export function useAudioPlayback({
     }
   }, [activeTrack]);
 
-  // Sync source when audioSrc changes
+  // Sync source when audioSource changes (object with { url, requestId, autoPlay })
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
 
-    if (audioSrc) {
-      userInitiatedPauseRef.current = false;
+    const url = audioSource?.url || null;
+    const autoPlay = audioSource?.autoPlay !== false;
+    const playSeq = ++playSequenceRef.current;
+    currentAudioUrlRef.current = url;
+
+    if (url) {
+      userInitiatedPauseRef.current = !autoPlay;
       wasInterruptedRef.current = false;
+      interruptedAtRef.current = 0;
       stopInterruptionRecovery();
 
-      // Assigning new src
-      audio.src = audioSrc;
+      if (!audio.paused && !isPrimingAudioRef.current) {
+        suppressPauseInterruptionRef.current = true;
+        audio.pause();
+      }
 
+      isPrimingAudioRef.current = false;
+      audio.src = url;
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // ignore before metadata
+      }
+
+      if (!autoPlay) {
+        setIsPlaying(false);
+        setIsBuffering(false);
+        return;
+      }
+
+      setIsBuffering(true);
       const playPromise = audio.play();
       if (playPromise !== undefined) {
         playPromise
           .then(() => {
+            if (playSeq !== playSequenceRef.current) return;
+            hasUnlockedAudioRef.current = true;
             setIsPlaying(true);
+            setIsBuffering(false);
             if ('mediaSession' in navigator) {
               navigator.mediaSession.playbackState = 'playing';
             }
           })
           .catch((err) => {
+            if (playSeq !== playSequenceRef.current) return;
+            if (err?.name === 'AbortError') return;
             console.warn('[AudioPlayback] Playback prevented by browser autoplay policy:', err);
+            setIsBuffering(false);
             setIsPlaying(false);
           });
       }
     } else {
+      isPrimingAudioRef.current = false;
+      if (!audio.paused) {
+        suppressPauseInterruptionRef.current = true;
+        audio.pause();
+      }
       audio.removeAttribute('src');
       audio.load();
       userInitiatedPauseRef.current = true;
       wasInterruptedRef.current = false;
+      interruptedAtRef.current = 0;
       stopInterruptionRecovery();
+      setIsPlaying(false);
+      setIsBuffering(false);
     }
-  }, [audioSrc, stopInterruptionRecovery]);
+  }, [audioSource, stopInterruptionRecovery]);
 
   // Sync volume with audio element
   useEffect(() => {
@@ -166,11 +413,17 @@ export function useAudioPlayback({
     const playHandler = () => {
       userInitiatedPauseRef.current = false;
       wasInterruptedRef.current = false;
+      interruptedAtRef.current = 0;
       stopInterruptionRecovery();
-      if (audio) {
+      if (audio && currentAudioUrlRef.current) {
+        const playSeq = ++playSequenceRef.current;
         audio
           .play()
-          .then(() => setIsPlaying(true))
+          .then(() => {
+            if (playSeq !== playSequenceRef.current) return;
+            hasUnlockedAudioRef.current = true;
+            setIsPlaying(true);
+          })
           .catch((err) => console.warn('[AudioPlayback] MediaSession play error:', err));
       }
     };
@@ -178,6 +431,7 @@ export function useAudioPlayback({
     const pauseHandler = () => {
       userInitiatedPauseRef.current = true;
       wasInterruptedRef.current = false;
+      interruptedAtRef.current = 0;
       stopInterruptionRecovery();
       if (audio) {
         audio.pause();
@@ -186,11 +440,11 @@ export function useAudioPlayback({
     };
 
     const prevHandler = () => {
-      if (onPreviousTrack) onPreviousTrack();
+      if (onPreviousTrack) onPreviousTrack(isShuffleRef.current);
     };
 
     const nextHandler = () => {
-      if (onNextTrack) onNextTrack();
+      if (onNextTrack) onNextTrack(isShuffleRef.current);
     };
 
     const seekToHandler = (details) => {
@@ -223,61 +477,49 @@ export function useAudioPlayback({
     };
   }, [onPreviousTrack, onNextTrack, stopInterruptionRecovery]);
 
-  // Visibility, Focus, and PageShow interruption auto-resumption listeners
+  // Visibility, Focus, PageShow, and Audio Route Change interruption auto-resumption listeners
   useEffect(() => {
-    const handleResumeCheck = () => {
-      const audio = audioRef.current;
-      if (!audio) return;
-
-      // If playback was stopped by a call or external app and user did not explicitly pause
-      if (wasInterruptedRef.current && !userInitiatedPauseRef.current && audio.paused) {
-        audio
-          .play()
-          .then(() => {
-            wasInterruptedRef.current = false;
-            setIsPlaying(true);
-            stopInterruptionRecovery();
-          })
-          .catch((err) => {
-            console.warn('[AudioPlayback] Auto-resume prevented by browser policy, awaiting interaction:', err);
-          });
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerResumeBurst();
       }
     };
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        handleResumeCheck();
-      }
+    const handleDeviceChange = () => {
+      triggerResumeBurst();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleResumeCheck);
-    window.addEventListener('pageshow', handleResumeCheck);
+    window.addEventListener('focus', triggerResumeBurst);
+    window.addEventListener('pageshow', triggerResumeBurst);
+    window.addEventListener('online', triggerResumeBurst);
+
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null;
+    if (mediaDevices && typeof mediaDevices.addEventListener === 'function') {
+      mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    }
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleResumeCheck);
-      window.removeEventListener('pageshow', handleResumeCheck);
+      window.removeEventListener('focus', triggerResumeBurst);
+      window.removeEventListener('pageshow', triggerResumeBurst);
+      window.removeEventListener('online', triggerResumeBurst);
+      if (mediaDevices && typeof mediaDevices.removeEventListener === 'function') {
+        mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+      }
       stopInterruptionRecovery();
     };
-  }, [stopInterruptionRecovery]);
+  }, [triggerResumeBurst, stopInterruptionRecovery]);
 
   // One-time user interaction fallback: If browser autoplay policy blocked
   // background resume, any screen tap / click resumes immediately
   useEffect(() => {
     const handleGestureResume = () => {
-      const audio = audioRef.current;
-      if (!audio) return;
-
-      if (wasInterruptedRef.current && !userInitiatedPauseRef.current && audio.paused) {
-        audio
-          .play()
-          .then(() => {
-            wasInterruptedRef.current = false;
-            setIsPlaying(true);
-            stopInterruptionRecovery();
-          })
-          .catch(() => {});
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      if (wasInterruptedRef.current && !userInitiatedPauseRef.current) {
+        attemptResumePlayback();
       }
     };
 
@@ -288,7 +530,7 @@ export function useAudioPlayback({
       window.removeEventListener('pointerdown', handleGestureResume);
       window.removeEventListener('keydown', handleGestureResume);
     };
-  }, [stopInterruptionRecovery]);
+  }, [attemptResumePlayback]);
 
   // Web Audio API AudioContext state listener (WebKit / Safari iOS call interruption detection)
   useEffect(() => {
@@ -297,27 +539,19 @@ export function useAudioPlayback({
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (AudioContextClass) {
         audioCtx = new AudioContextClass();
+        audioCtxRef.current = audioCtx;
 
         const handleAudioCtxState = () => {
           if (audioCtx.state === 'interrupted') {
-            if (!userInitiatedPauseRef.current) {
+            if (!userInitiatedPauseRef.current && currentAudioUrlRef.current && isPlayingRef.current) {
               wasInterruptedRef.current = true;
+              if (!interruptedAtRef.current) interruptedAtRef.current = Date.now();
               startInterruptionRecovery();
             }
           } else if (audioCtx.state === 'running' || audioCtx.state === 'suspended') {
             if (wasInterruptedRef.current && !userInitiatedPauseRef.current) {
               audioCtx.resume().catch(() => {});
-              const audio = audioRef.current;
-              if (audio && audio.paused) {
-                audio
-                  .play()
-                  .then(() => {
-                    wasInterruptedRef.current = false;
-                    setIsPlaying(true);
-                    stopInterruptionRecovery();
-                  })
-                  .catch(() => {});
-              }
+              triggerResumeBurst();
             }
           }
         };
@@ -330,6 +564,7 @@ export function useAudioPlayback({
 
     return () => {
       if (audioCtx) {
+        audioCtxRef.current = null;
         try {
           audioCtx.close();
         } catch {
@@ -337,29 +572,46 @@ export function useAudioPlayback({
         }
       }
     };
-  }, [startInterruptionRecovery, stopInterruptionRecovery]);
+  }, [startInterruptionRecovery, triggerResumeBurst]);
 
   // Native Audio Element Event Handlers
   const handleAudioPlay = useCallback(() => {
+    if (isPrimingAudioRef.current) return;
+    suppressPauseInterruptionRef.current = false;
+    hasUnlockedAudioRef.current = true;
     userInitiatedPauseRef.current = false;
     wasInterruptedRef.current = false;
+    interruptedAtRef.current = 0;
     stopInterruptionRecovery();
     setIsPlaying(true);
     setIsBuffering(false);
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'playing';
     }
   }, [stopInterruptionRecovery]);
 
   const handleAudioPause = useCallback(() => {
+    if (isPrimingAudioRef.current) return;
+    if (suppressPauseInterruptionRef.current) {
+      suppressPauseInterruptionRef.current = false;
+      setIsPlaying(false);
+      return;
+    }
+
     const audio = audioRef.current;
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       navigator.mediaSession.playbackState = 'paused';
     }
 
-    // If audio paused but not at track end and not explicitly paused by user -> interruption!
-    if (audio && !audio.ended && !userInitiatedPauseRef.current) {
+    // If audio paused unexpectedly (not at track end and not explicitly paused by user) -> call/focus interruption
+    if (audio && !audio.ended && !userInitiatedPauseRef.current && currentAudioUrlRef.current) {
       wasInterruptedRef.current = true;
+      if (!interruptedAtRef.current) {
+        interruptedAtRef.current = Date.now();
+      }
       startInterruptionRecovery();
     }
 
@@ -368,28 +620,44 @@ export function useAudioPlayback({
 
   const togglePlay = useCallback(() => {
     const audio = audioRef.current;
-    if (!audio || !audioSrc) return;
+    if (!audio || !currentAudioUrlRef.current) return;
+
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
 
     if (isPlaying) {
       userInitiatedPauseRef.current = true;
       wasInterruptedRef.current = false;
+      interruptedAtRef.current = 0;
       stopInterruptionRecovery();
       audio.pause();
     } else {
       userInitiatedPauseRef.current = false;
       wasInterruptedRef.current = false;
+      interruptedAtRef.current = 0;
       stopInterruptionRecovery();
-      audio.play().catch((err) => {
-        console.warn('[AudioPlayback] Play error:', err);
-      });
+      const playSeq = ++playSequenceRef.current;
+      audio
+        .play()
+        .then(() => {
+          if (playSeq !== playSequenceRef.current) return;
+          hasUnlockedAudioRef.current = true;
+          setIsPlaying(true);
+        })
+        .catch((err) => {
+          if (playSeq !== playSequenceRef.current || err?.name === 'AbortError') return;
+          console.warn('[AudioPlayback] Play error:', err);
+        });
     }
-  }, [isPlaying, audioSrc, stopInterruptionRecovery]);
+  }, [isPlaying, stopInterruptionRecovery]);
 
   const seek = useCallback((time) => {
     const audio = audioRef.current;
     if (audio) {
       audio.currentTime = time;
       setCurrentTime(time);
+      lastKnownTimeRef.current = time;
     }
   }, []);
 
@@ -423,12 +691,13 @@ export function useAudioPlayback({
   }, []);
 
   const handleTrackEnded = useCallback(() => {
+    if (isPrimingAudioRef.current) return;
     const audio = audioRef.current;
     if (repeatMode === 'one' && audio) {
       audio.currentTime = 0;
-      audio.play();
+      audio.play().catch(() => {});
     } else if (onNextTrack) {
-      onNextTrack(isShuffle);
+      onNextTrack(isShuffle, { immediate: true });
     } else {
       setIsPlaying(false);
     }
@@ -459,7 +728,10 @@ export function useAudioPlayback({
     handleTrackEnded,
     handleAudioPlay,
     handleAudioPause,
+    unlockAudio,
+    pauseForTrackSwitch,
     isSeekingRef,
+    isPrimingAudioRef,
     userInitiatedPauseRef,
     wasInterruptedRef,
   };

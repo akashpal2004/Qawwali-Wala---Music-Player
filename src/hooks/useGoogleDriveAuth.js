@@ -27,8 +27,11 @@ function getSavedAuthState() {
       return { token, expiresAt, isConnected: true };
     }
 
-    // Token expired or missing, but user was marked as connected
-    return { token: null, expiresAt: null, isConnected: true };
+    // Token expired or missing: clear stale session rather than triggering an unexpected popup on load
+    localStorage.removeItem(STORAGE_TOKEN_KEY);
+    localStorage.removeItem(STORAGE_EXPIRES_KEY);
+    localStorage.removeItem(STORAGE_CONNECTED_KEY);
+    return { token: null, expiresAt: null, isConnected: false };
   } catch (err) {
     console.warn('Failed to read auth state from localStorage:', err);
     return { token: null, expiresAt: null, isConnected: false };
@@ -169,20 +172,13 @@ export function useGoogleDriveAuth(customClientId) {
           }
         },
       });
-
-      // If user was previously connected but the stored token is expired or missing, auto-refresh silently
-      const savedAuth = getSavedAuthState();
-      if (savedAuth.isConnected && !savedAuth.token) {
-        setIsLoading(true);
-        tokenClientRef.current.requestAccessToken({ prompt: '' });
-      }
     } catch (err) {
       console.error('Failed to initialize Google token client:', err);
       setError('Failed to initialize Google Identity Services client.');
     }
   }, [isGsiReady, clientId]);
 
-  // Proactively renew token 5 minutes before it expires
+  // Clear token cleanly upon expiry instead of opening an unprompted Google account chooser popup
   useEffect(() => {
     if (refreshTimerRef.current) {
       clearTimeout(refreshTimerRef.current);
@@ -191,19 +187,14 @@ export function useGoogleDriveAuth(customClientId) {
 
     if (!token || !tokenExpiresAt || !isDriveConnected) return;
 
-    const timeUntilExpiry = tokenExpiresAt - Date.now();
-    const refreshDelay = Math.max(10000, timeUntilExpiry - 5 * 60 * 1000);
+    const timeUntilExpiry = Math.max(0, tokenExpiresAt - Date.now() - 60000);
 
     refreshTimerRef.current = setTimeout(() => {
-      if (tokenClientRef.current && isDriveConnected) {
-        console.log('Proactively renewing Google Drive access token in background...');
-        try {
-          tokenClientRef.current.requestAccessToken({ prompt: '' });
-        } catch (e) {
-          console.warn('Proactive token renewal failed:', e);
-        }
-      }
-    }, refreshDelay);
+      clearPersistedAuthState();
+      setToken(null);
+      setTokenExpiresAt(null);
+      setIsDriveConnected(false);
+    }, timeUntilExpiry);
 
     return () => {
       if (refreshTimerRef.current) {

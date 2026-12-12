@@ -381,19 +381,20 @@ export async function fetchDriveAudioFiles(folderId, auth) {
  *
  * @param {string} fileId - The Google Drive File ID
  * @param {string|{token?: string, apiKey?: string, usePublicProxy?: boolean}} auth - OAuth token or auth object
+ * @param {AbortSignal} [signal] - Optional abort signal to cancel in-flight fetch
  * @returns {Promise<string>} Blob Object URL (blob:http://...)
  */
-export async function streamTrackAudio(fileId, auth) {
+export async function streamTrackAudio(fileId, auth, signal) {
   if (!fileId) throw new Error('File ID is required for audio streaming.');
 
   const { token, apiKey, usePublicProxy } = normalizeDriveAuth(auth);
 
   let response;
   if (!token && !apiKey && usePublicProxy) {
-    response = await fetch(`/api/drive-stream?id=${encodeURIComponent(fileId)}`);
+    response = await fetch(`/api/drive-stream?id=${encodeURIComponent(fileId)}`, { signal });
   } else {
     const { url, options } = buildDriveRequest(`/${fileId}`, { alt: 'media' }, auth, false);
-    response = await fetch(url, options);
+    response = await fetch(url, { ...options, signal });
   }
 
   if (!response.ok) {
